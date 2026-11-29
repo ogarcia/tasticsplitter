@@ -10,6 +10,7 @@ use tokio::time::{Duration, Instant};
 
 use crate::backend::{self, RadioIo};
 use crate::frontend::tcp::{ClientEvent, ClientId, TcpFrontend};
+use crate::outbox::{Outbox, Outgoing};
 use crate::store::{NewMessage, Retention, Store};
 
 /// want_config nonces with a meaning of their own: only the config (no
@@ -35,6 +36,11 @@ const PENDING_TTL: Duration = Duration::from_secs(600);
 /// Admin commands to the local node are applied after the radio queues
 /// them; give it a moment before reading the config back.
 const ADMIN_RESYNC_DELAY: Duration = Duration::from_secs(3);
+/// A text the radio queued is echoed to the other clients this long after,
+/// unless a NAK refuses it meanwhile: the firmware's rate limit answers
+/// with a QueueStatus that says queued and a RATE_LIMIT_EXCEEDED NAK right
+/// behind it.
+const ECHO_GRACE: Duration = Duration::from_secs(1);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 const TICK: Duration = Duration::from_secs(1);
 
@@ -82,6 +88,8 @@ struct Pending {
     sent_at: Instant,
     /// Text packet to echo to the other clients once the radio queues it.
     echo: Option<pb::MeshPacket>,
+    /// When to echo it: the radio queued it; see `ECHO_GRACE`.
+    echo_at: Option<Instant>,
     /// Admin command that changes the local node: its config must be read
     /// again.
     local_admin: bool,
@@ -416,6 +424,8 @@ pub struct Core {
     event_rx: mpsc::UnboundedReceiver<ClientEvent>,
     clients: HashMap<ClientId, Client>,
     pending: HashMap<u32, Pending>,
+    /// Client packets waiting for the radio to take them.
+    outbox: Outbox,
     cache: Option<ConfigCache>,
     history: History,
     sync: Option<Sync>,
@@ -457,6 +467,7 @@ impl Core {
             event_rx,
             clients: HashMap::new(),
             pending: HashMap::new(),
+            outbox: Outbox::default(),
             cache: None,
             history: History::default(),
             sync: None,
@@ -495,6 +506,8 @@ impl Core {
             // forget what was in flight with this radio.
             self.radio_up_tx.send_replace(false);
             self.pending.clear();
+            // The firmware's rate limits are per connection, too.
+            self.outbox = Outbox::default();
             // The next radio (maybe another one) replays its own.
             self.history = History::default();
             self.sync = None;
@@ -564,6 +577,7 @@ impl Core {
         let mut next_periodic = (!resync_every.is_zero()).then(|| Instant::now() + resync_every);
 
         loop {
+            let wakeup = self.next_wakeup();
             tokio::select! {
                 frame = io.recv_rx.recv() => {
                     let Some(frame) = frame else {
@@ -573,6 +587,10 @@ impl Core {
                 }
                 Some(event) = self.event_rx.recv() => {
                     self.handle_client_event(&io, event).await;
+                }
+                _ = sleep_until_some(wakeup) => {
+                    self.pump_outbox(&io);
+                    self.flush_echoes().await;
                 }
                 _ = tick.tick() => {
                     let now = Instant::now();
@@ -673,7 +691,17 @@ impl Core {
                 }
             }
             Some(V::Packet(p)) => self.handle_radio_packet(frame.clone(), p).await,
-            Some(V::QueueStatus(q)) => self.handle_queue_status(&frame, q).await,
+            Some(V::QueueStatus(q)) => self.handle_queue_status(io, &frame, q).await,
+            // Notifications about a packet (duty cycle, traceroute limit...)
+            // belong to whoever sent it.
+            Some(V::ClientNotification(n)) => match n
+                .reply_id
+                .and_then(|id| self.pending.get(&id))
+                .map(|p| p.client_id)
+            {
+                Some(client_id) => self.send_to(&client_id, frame),
+                None => self.broadcast(None, &frame),
+            },
             Some(V::Rebooted(_)) => {
                 tracing::warn!("radio rebooted, reading its configuration again");
                 self.broadcast(None, &frame);
@@ -733,9 +761,21 @@ impl Core {
         // ACKs and responses belong to whoever sent the request.
         if let Some(data) = data
             && data.request_id != 0
-            && let Some(pending) = self.pending.get(&data.request_id)
+            && let Some(pending) = self.pending.get_mut(&data.request_id)
         {
             let (client_id, local_admin) = (pending.client_id, pending.local_admin);
+            let error = routing_error(data);
+            if let Some(error) = error {
+                // Refused after all: the other clients must not see it.
+                pending.echo = None;
+                pending.echo_at = None;
+                tracing::debug!(
+                    client = %client_id,
+                    request_id = format_args!("{:#010x}", data.request_id),
+                    error = error.as_str_name(),
+                    "radio NAK"
+                );
+            }
             if local_admin {
                 self.schedule_resync(ADMIN_RESYNC_DELAY, "admin change");
             }
@@ -746,6 +786,9 @@ impl Core {
                 "reply routed to its requester"
             );
             self.send_to(&client_id, frame);
+            if error == Some(pb::routing::Error::DutyCycleLimit) {
+                self.duty_cycle_hit();
+            }
             return;
         }
 
@@ -759,27 +802,55 @@ impl Core {
         }
     }
 
-    async fn handle_queue_status(&mut self, frame: &[u8], q: &pb::QueueStatus) {
+    async fn handle_queue_status(&mut self, io: &RadioIo, frame: &[u8], q: &pb::QueueStatus) {
+        self.outbox
+            .radio_queue_status(q.free, q.maxlen, Instant::now());
         let Some(pending) = self.pending.get_mut(&q.mesh_packet_id) else {
             self.broadcast(None, frame);
+            // Maybe the word that the radio's full TX queue freed up.
+            self.pump_outbox(io);
             return;
         };
         let client_id = pending.client_id;
-        let port = pending.port;
         let local_admin = pending.local_admin;
-        let echo = pending.echo.take();
+        // res is a meshtastic_Routing_Error: 0 means queued.
+        if q.res == 0 {
+            if pending.echo.is_some() {
+                pending.echo_at = Some(Instant::now() + ECHO_GRACE);
+            }
+        } else {
+            pending.echo = None;
+        }
         self.send_to(&client_id, frame.to_vec());
 
-        // res is a meshtastic_Routing_Error: 0 means queued.
         if q.res != 0 {
             tracing::debug!(id = q.mesh_packet_id, res = q.res, "radio refused packet");
+            if q.res == pb::routing::Error::DutyCycleLimit as i32 {
+                self.duty_cycle_hit();
+            }
             return;
         }
         if local_admin {
             self.schedule_resync(ADMIN_RESYNC_DELAY, "admin change");
         }
-        if let Some(mut p) = echo {
-            // What the other clients would see had it come over the air.
+        self.pump_outbox(io);
+    }
+
+    /// Echo the texts whose grace period is over to the other clients, as
+    /// they would have seen them had they come over the air.
+    async fn flush_echoes(&mut self) {
+        let now = Instant::now();
+        let mut due = Vec::new();
+        for pending in self.pending.values_mut() {
+            if let Some(at) = pending.echo_at.filter(|at| *at <= now) {
+                pending.echo_at = None;
+                if let Some(p) = pending.echo.take() {
+                    due.push((at, pending.client_id, pending.port, p));
+                }
+            }
+        }
+        due.sort_by_key(|(at, ..)| *at);
+        for (_, client_id, port, mut p) in due {
             let my_node_num = self.cache.as_ref().map_or(0, |c| c.my_node_num);
             if p.from == 0 {
                 p.from = my_node_num;
@@ -992,6 +1063,7 @@ impl Core {
                 port,
                 sent_at: Instant::now(),
                 echo,
+                echo_at: None,
                 local_admin,
             },
         ) && previous.client_id != client_id
@@ -1004,9 +1076,85 @@ impl Core {
             id = format_args!("{:#010x}", p.id),
             to = format_args!("!{:08x}", p.to),
             portnum = portnum_of(&p),
-            "packet to radio"
+            "packet from client"
         );
-        let _ = io.send_tx.send(payload);
+        self.outbox.push(Outgoing {
+            id: p.id,
+            portnum: portnum_of(&p),
+            channel: p.channel,
+            payload,
+            queued_at: Instant::now(),
+        });
+        self.pump_outbox(io);
+    }
+
+    /// Hand the radio the client packets it will take now; give up on
+    /// those that waited too long.
+    fn pump_outbox(&mut self, io: &RadioIo) {
+        let now = Instant::now();
+        for packet in self.outbox.expired(now) {
+            tracing::warn!(
+                id = format_args!("{:#010x}", packet.id),
+                portnum = packet.portnum,
+                "packet waited too long for the radio, dropped"
+            );
+            self.refuse(&packet, pb::routing::Error::RateLimitExceeded);
+        }
+        for packet in self.outbox.ready(now) {
+            tracing::debug!(
+                id = format_args!("{:#010x}", packet.id),
+                portnum = packet.portnum,
+                waited_ms = now.duration_since(packet.queued_at).as_millis() as u64,
+                "packet to radio"
+            );
+            let _ = io.send_tx.send(packet.payload);
+        }
+    }
+
+    /// The radio is over its duty cycle: it will refuse everything for
+    /// minutes, so refuse what is waiting right away.
+    fn duty_cycle_hit(&mut self) {
+        let waiting = self.outbox.drain();
+        if !waiting.is_empty() {
+            tracing::warn!(
+                packets = waiting.len(),
+                "radio over its duty cycle, refusing waiting packets"
+            );
+        }
+        for packet in waiting {
+            self.refuse(&packet, pb::routing::Error::DutyCycleLimit);
+        }
+    }
+
+    /// Answer a packet that never reached the radio the way the radio
+    /// refuses one: a QueueStatus and a routing NAK to its sender.
+    fn refuse(&mut self, packet: &Outgoing, error: pb::routing::Error) {
+        let Some(pending) = self.pending.remove(&packet.id) else {
+            return;
+        };
+        let (free, maxlen) = self.outbox.radio_queue();
+        self.send_to(
+            &pending.client_id,
+            encode_from_radio(from_radio::PayloadVariant::QueueStatus(pb::QueueStatus {
+                res: error as i32,
+                free,
+                maxlen,
+                mesh_packet_id: packet.id,
+            })),
+        );
+        let my_node_num = self.cache.as_ref().map_or(0, |c| c.my_node_num);
+        self.send_to(
+            &pending.client_id,
+            nak_frame(my_node_num, packet.id, packet.channel, error),
+        );
+    }
+
+    fn next_wakeup(&self) -> Option<Instant> {
+        let echo = self.pending.values().filter_map(|p| p.echo_at).min();
+        match (self.outbox.next_wakeup(), echo) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     // --- Helpers ---
@@ -1065,6 +1213,56 @@ fn portnum_of(p: &pb::MeshPacket) -> i32 {
     match &p.payload_variant {
         Some(mesh_packet::PayloadVariant::Decoded(data)) => data.portnum,
         _ => -1,
+    }
+}
+
+/// The error of a routing NAK, if the packet is one.
+fn routing_error(data: &pb::Data) -> Option<pb::routing::Error> {
+    if data.portnum != pb::PortNum::RoutingApp as i32 {
+        return None;
+    }
+    match pb::Routing::decode(data.payload.as_slice()).ok()?.variant? {
+        pb::routing::Variant::ErrorReason(e) => match pb::routing::Error::try_from(e) {
+            Ok(pb::routing::Error::None) => None,
+            Ok(error) => Some(error),
+            // Unknown to us, but an error all the same.
+            Err(_) => Some(pb::routing::Error::BadRequest),
+        },
+        _ => None,
+    }
+}
+
+/// A routing NAK like the radio sends its client for a refused packet.
+fn nak_frame(
+    my_node_num: u32,
+    request_id: u32,
+    channel: u32,
+    error: pb::routing::Error,
+) -> Vec<u8> {
+    let routing = pb::Routing {
+        variant: Some(pb::routing::Variant::ErrorReason(error as i32)),
+    };
+    encode_from_radio(from_radio::PayloadVariant::Packet(pb::MeshPacket {
+        from: my_node_num,
+        to: my_node_num,
+        channel,
+        id: rand::random::<u32>().max(1),
+        rx_time: chrono::Utc::now().timestamp() as u32,
+        priority: pb::mesh_packet::Priority::Ack as i32,
+        payload_variant: Some(mesh_packet::PayloadVariant::Decoded(pb::Data {
+            portnum: pb::PortNum::RoutingApp as i32,
+            payload: routing.encode_to_vec(),
+            request_id,
+            ..Default::default()
+        })),
+        ..Default::default()
+    }))
+}
+
+async fn sleep_until_some(at: Option<Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
     }
 }
 

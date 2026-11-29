@@ -3,6 +3,7 @@ mod cli;
 mod core;
 mod frontend;
 mod logging;
+mod outbox;
 mod protocol;
 mod store;
 

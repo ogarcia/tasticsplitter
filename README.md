@@ -61,28 +61,42 @@ does the same for MeshCore.
    `want_config`, as with the radio itself.
 3. Packets from clients are forwarded to the radio byte for byte (a
    packet without id gets one, since replies are matched by id). The
-   radio's `QueueStatus` for it, its routing ACK and any response
-   (`request_id`: admin, traceroute, position requests...) go back only to
-   the client that sent it.
-4. Once the radio queues a text message from a client, the other clients
+   radio's `QueueStatus` for it, its routing ACK, any response
+   (`request_id`: admin, traceroute, position requests...) and any
+   notification about it (`reply_id`) go back only to the client that
+   sent it.
+4. Packets are paced to the firmware's limits. The firmware takes at
+   most a text every 2 s, a traceroute every 30 s and a position,
+   waypoint, alert or telemetry packet every 10 s from each API
+   connection, and every client shares the proxy's one connection. So
+   the proxy holds a packet until the radio will take it; a port that
+   must wait doesn't hold up the others. Nothing goes out while the
+   radio says its TX queue is full. A packet still waiting after 45 s
+   is answered with a `RATE_LIMIT_EXCEEDED` queue status and NAK, as the
+   radio would. When the radio refuses a packet for its duty cycle, it
+   will refuse everything for minutes, so every waiting packet is
+   answered with `DUTY_CYCLE_LIMIT` right away.
+5. Once the radio queues a text message from a client, the other clients
    get it as if it had arrived over the air (`from` set to the local
-   node). Refused packets are not echoed.
-5. Everything else the radio sends (incoming packets, log records,
+   node), a second later. Refused packets are not echoed, including
+   those refused by a NAK in that second: the firmware's own rate limit
+   answers with a queue status that says queued.
+6. Everything else the radio sends (incoming packets, log records,
    notifications...) goes to every client.
-6. The cached node database follows the traffic like the firmware's
+7. The cached node database follows the traffic like the firmware's
    does: last heard, SNR, hops, and the user, position and device
    metrics carried by NODEINFO, POSITION and TELEMETRY packets. New
    nodes are added. The whole configuration is read again after an
    admin command to the local node, when the radio reboots, and every
    `TASTICSPLITTER_RESYNC_MINUTES`.
-7. Missed messages: text messages (incoming, or echoed from another
+8. Missed messages: text messages (incoming, or echoed from another
    client) are stored in SQLite. A client is identified by the frontend
    port it connects to — the API carries no app name. When a known
    client completes its `want_config`, the messages it missed are sent
    right after it, except its own. A client never seen before starts
    from that moment. Give each app its own port
    (`--tcp-frontend-port 4403,4404`) so each keeps its own history.
-8. Packet history: after every full `want_config` (not 69420 / 69421)
+9. Packet history: after every full `want_config` (not 69420 / 69421)
    firmware 2.8 replays the last position, node info, node status and
    telemetry (device, environment... apart) it heard from each node, so
    apps can fill in their node list. The proxy keeps the same history,
@@ -94,7 +108,7 @@ does the same for MeshCore.
    database. Nodes gone from the radio's node list after a re-read (a
    client removed them, or the firmware purged them) leave the history
    too, so it doesn't bring them back to the apps.
-9. Heartbeats and `disconnect` from clients stay in the proxy, which
+10. Heartbeats and `disconnect` from clients stay in the proxy, which
    keeps the radio session alive with its own heartbeats.
 
 The proxy never re-encodes what it relays, so fields added by firmware
@@ -257,6 +271,10 @@ Each test gets a fresh fake radio and proxy on ephemeral ports.
 | `reconnect_backs_off` | A client that takes the node over is kicked out after 5 s, then 10 s |
 | `resync_replay_not_rebroadcast` | The radio's history replay after a re-read doesn't reach connected clients |
 | `removed_node_leaves_history` | A node removed from the radio isn't sent in the history any more |
+| `texts_paced` | Two clients sending at once both get through, 2 s apart at the radio |
+| `rate_limited_text_not_echoed` | A text the radio drops for its rate limit (queued status plus NAK) isn't echoed |
+| `duty_cycle_refuses_waiting` | Over the duty cycle, waiting packets get `DUTY_CYCLE_LIMIT` at once; the notification only reaches their sender |
+| `full_tx_queue_holds` | Nothing reaches the radio while its TX queue is full, until it frees up |
 
 The fake radio also runs standalone:
 

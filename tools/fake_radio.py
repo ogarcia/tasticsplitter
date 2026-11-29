@@ -6,8 +6,10 @@
 """Fake Meshtastic radio speaking the client API over TCP.
 
 Mimics what tasticsplitter relies on from the firmware: the want_config
-stream, a QueueStatus for every packet, routing ACKs, admin get/set owner
-and only one API client at a time (a new connection replaces the old).
+stream, a QueueStatus for every packet, routing ACKs, admin get/set owner,
+the per-connection rate limits on client packets, the duty cycle limit, a
+full TX queue and only one API client at a time (a new connection replaces
+the old).
 Usable standalone or imported by test_proxy.py to inject traffic.
 """
 import argparse
@@ -34,6 +36,17 @@ BROADCAST = 0xFFFFFFFF
 MY_NODE = 0x11111111
 OTHER_NODES = {0x22222222: "Alice", 0x33333333: "Bob"}
 SPECIAL_NONCES = (69420, 69421)
+# Minimum seconds between two client packets of a port, per connection
+# (PhoneAPI::handleToRadioPacket).
+RATE_LIMITS = {
+    portnums_pb2.TEXT_MESSAGE_APP: 2,
+    portnums_pb2.TRACEROUTE_APP: 30,
+    portnums_pb2.POSITION_APP: 10,
+    portnums_pb2.WAYPOINT_APP: 10,
+    portnums_pb2.ALERT_APP: 10,
+    portnums_pb2.TELEMETRY_APP: 10,
+}
+QUEUE_MAXLEN = 16
 HISTORY_PORTS = (
     portnums_pb2.POSITION_APP,
     portnums_pb2.NODEINFO_APP,
@@ -87,6 +100,19 @@ class FakeRadio:
         # Monotonic time of every accepted connection.
         self.connect_times: list[float] = []
         self.next_from_id = 1
+        # Rate limits in force (tests may change them) and when each port
+        # was last accepted on the current connection.
+        self.rate_limits = dict(RATE_LIMITS)
+        self.last_port_time: dict[int, float] = {}
+        # Monotonic time each accepted client packet came in.
+        self.accepted: list[tuple[float, mesh_pb2.MeshPacket]] = []
+        # Over the duty cycle: every packet for the mesh is refused.
+        self.duty_cycle_exceeded = False
+        # Free slots in the TX queue, as reported in every QueueStatus.
+        self.tx_free = QUEUE_MAXLEN
+        # Packets for the mesh leave the TX queue at once; when False they
+        # stay in it until queue_freed().
+        self.tx_drains = True
         # Last packet per (node, port, telemetry kind), replayed after every
         # full want_config like firmware 2.8 does. Seeded with old traffic.
         self.history: dict[tuple, mesh_pb2.MeshPacket] = {}
@@ -129,6 +155,7 @@ class FakeRadio:
         if self.writer:
             self.writer.close()
         self.writer = writer
+        self.last_port_time = {}
         self.connections += 1
         self.connect_times.append(asyncio.get_running_loop().time())
         frames = FrameReader(reader)
@@ -224,16 +251,71 @@ class FakeRadio:
         q.id = replay_id(src, q.rx_time, kind)
         return q
 
-    def on_packet(self, p: mesh_pb2.MeshPacket):
-        # Channel indexes past 7 don't exist: the radio refuses the packet.
-        res = 0 if p.channel < 8 else 1
+    def queue_status(self, res: int, packet_id: int):
         self.send(
             mesh_pb2.FromRadio(
                 queueStatus=mesh_pb2.QueueStatus(
-                    res=res, free=16, maxlen=16, mesh_packet_id=p.id
+                    res=res, free=self.tx_free, maxlen=QUEUE_MAXLEN, mesh_packet_id=packet_id
                 )
             )
         )
+
+    def queue_freed(self, free=QUEUE_MAXLEN):
+        """The TX queue drained: the firmware says so unprompted."""
+        self.tx_free = free
+        self.queue_status(0, 0)
+
+    def nak(self, p: mesh_pb2.MeshPacket, error: int):
+        routing = mesh_pb2.Routing(error_reason=error)
+        self.send_packet(
+            MY_NODE, MY_NODE, portnums_pb2.ROUTING_APP, routing.SerializeToString(),
+            p.channel, request_id=p.id,
+        )
+
+    def notify(self, p: mesh_pb2.MeshPacket, message: str):
+        self.send(
+            mesh_pb2.FromRadio(
+                clientNotification=mesh_pb2.ClientNotification(
+                    reply_id=p.id, level=30, message=message, time=int(time.time())
+                )
+            )
+        )
+
+    def rate_limited(self, p: mesh_pb2.MeshPacket) -> bool:
+        """The firmware's throttle: says queued, but drops the packet."""
+        port = p.decoded.portnum
+        limit = self.rate_limits.get(port)
+        last = self.last_port_time.get(port)
+        now = asyncio.get_running_loop().time()
+        if limit is None or last is None or now - last >= limit:
+            return False
+        log.info("rate limit portnum %d", port)
+        if port == portnums_pb2.TRACEROUTE_APP:
+            self.notify(p, "TraceRoute can only be sent once every 30 seconds")
+        self.queue_status(0, p.id)
+        if port == portnums_pb2.TEXT_MESSAGE_APP:
+            self.nak(p, mesh_pb2.Routing.Error.RATE_LIMIT_EXCEEDED)
+        return True
+
+    def on_packet(self, p: mesh_pb2.MeshPacket):
+        if p.HasField("decoded") and self.rate_limited(p):
+            return
+        if p.HasField("decoded"):
+            self.last_port_time[p.decoded.portnum] = asyncio.get_running_loop().time()
+        self.accepted.append((asyncio.get_running_loop().time(), p))
+
+        if self.duty_cycle_exceeded and p.to not in (0, MY_NODE):
+            self.notify(p, "Duty cycle limit exceeded. You can send again in 5 mins")
+            self.queue_status(mesh_pb2.Routing.Error.DUTY_CYCLE_LIMIT, p.id)
+            self.nak(p, mesh_pb2.Routing.Error.DUTY_CYCLE_LIMIT)
+            return
+
+        # Channel indexes past 7 don't exist: the radio refuses the packet.
+        # A full TX queue refuses it too.
+        res = 0 if p.channel < 8 and self.tx_free > 0 else 1
+        if res == 0 and p.to not in (0, MY_NODE) and not self.tx_drains:
+            self.tx_free -= 1
+        self.queue_status(res, p.id)
         if res != 0 or not p.HasField("decoded"):
             return
 

@@ -131,6 +131,54 @@ def is_response_to(packet_id: int):
     )
 
 
+def is_nak(packet_id: int, error: int):
+    def check(m):
+        if not is_response_to(packet_id)(m):
+            return False
+        if m.packet.decoded.portnum != portnums_pb2.ROUTING_APP:
+            return False
+        routing = mesh_pb2.Routing()
+        routing.ParseFromString(m.packet.decoded.payload)
+        return routing.error_reason == error
+
+    return check
+
+
+def is_notification(m) -> bool:
+    return m.WhichOneof("payload_variant") == "clientNotification"
+
+
+async def collect(c: "Client", wait=1.0) -> list[mesh_pb2.FromRadio]:
+    """Everything the client gets within `wait` seconds."""
+    got = []
+    deadline = asyncio.get_running_loop().time() + wait
+    try:
+        while (left := deadline - asyncio.get_running_loop().time()) > 0:
+            got.append(await c.recv(left))
+    except (TimeoutError, asyncio.TimeoutError):
+        pass
+    return got
+
+
+def get_owner(packet_id: int) -> mesh_pb2.ToRadio:
+    req = admin_pb2.AdminMessage(get_owner_request=True)
+    return mesh_pb2.ToRadio(
+        packet=mesh_pb2.MeshPacket(
+            to=MY_NODE,
+            id=packet_id,
+            decoded=mesh_pb2.Data(
+                portnum=portnums_pb2.ADMIN_APP,
+                payload=req.SerializeToString(),
+                want_response=True,
+            ),
+        )
+    )
+
+
+RATE_LIMIT_EXCEEDED = mesh_pb2.Routing.Error.RATE_LIMIT_EXCEEDED
+DUTY_CYCLE_LIMIT = mesh_pb2.Routing.Error.DUTY_CYCLE_LIMIT
+
+
 def is_history(m) -> bool:
     return m.WhichOneof("payload_variant") == "packet" and m.packet.decoded.portnum in (
         portnums_pb2.POSITION_APP,
@@ -548,6 +596,84 @@ async def test_reconnect_backs_off(env: Env):
     assert 9 <= delays[1] < 13, delays
 
 
+async def test_texts_paced(env: Env):
+    """Two clients talking at once both get through the radio's 2 s limit."""
+    a = await env.client()
+    b = await env.client(1)
+    a.send_text("first", 0x8001)
+    b.send_text("second", 0x8002)
+    got_a, got_b = await asyncio.gather(collect(a, 4), collect(b, 4))
+    for got, mine, theirs in ((got_a, 0x8001, "second"), (got_b, 0x8002, "first")):
+        status = next(m for m in got if is_queue_status(mine)(m))
+        assert status.queueStatus.res == 0, status
+        assert not any(is_nak(mine, RATE_LIMIT_EXCEEDED)(m) for m in got), got
+        assert any(is_text(theirs)(m) for m in got), got
+    texts = [
+        t for t, p in env.radio.accepted
+        if p.decoded.portnum == portnums_pb2.TEXT_MESSAGE_APP
+    ]
+    assert len(texts) == 2 and texts[1] - texts[0] >= 2, texts
+    a.close()
+    b.close()
+
+
+async def test_rate_limited_text_not_echoed(env: Env):
+    """A text the radio drops for its rate limit, despite a queued status,
+    doesn't reach the other clients."""
+    env.radio.rate_limits[portnums_pb2.TEXT_MESSAGE_APP] = 5
+    a = await env.client()
+    b = await env.client(1)
+    a.send_text("kept", 0x8101)
+    a.send_text("dropped", 0x8102)
+    await a.expect(is_nak(0x8102, RATE_LIMIT_EXCEEDED))
+    await b.expect(is_text("kept"))
+    await b.nothing(is_text("dropped"), wait=2)
+    a.close()
+    b.close()
+
+
+async def test_duty_cycle_refuses_waiting(env: Env):
+    """Over the duty cycle, waiting packets are refused at once, and the
+    radio's notification only reaches their sender."""
+    env.radio.duty_cycle_exceeded = True
+    a = await env.client()
+    b = await env.client(1)
+    ids = (0x8201, 0x8202, 0x8203)
+    for n, pid in enumerate(ids):
+        a.send_text(f"too much {n}", pid)
+    got = await collect(a, wait=1.5)
+    for pid in ids:
+        status = next((m for m in got if is_queue_status(pid)(m)), None)
+        assert status and status.queueStatus.res == DUTY_CYCLE_LIMIT, (pid, got)
+        assert any(is_nak(pid, DUTY_CYCLE_LIMIT)(m) for m in got), (pid, got)
+    assert any(is_notification(m) and m.clientNotification.reply_id == ids[0] for m in got)
+    texts = [p for _, p in env.radio.accepted if p.decoded.portnum == portnums_pb2.TEXT_MESSAGE_APP]
+    assert len(texts) == 1, texts
+    await b.nothing(
+        lambda m: is_notification(m)
+        or (m.WhichOneof("payload_variant") == "packet"
+            and m.packet.decoded.portnum in (portnums_pb2.TEXT_MESSAGE_APP, portnums_pb2.ROUTING_APP))
+    )
+    a.close()
+    b.close()
+
+
+async def test_full_tx_queue_holds(env: Env):
+    """Nothing goes to the radio while its TX queue is full."""
+    env.radio.tx_drains = False
+    env.radio.tx_free = 1
+    a = await env.client()
+    a.send_text("last slot", 0x8301, to=0x22222222)
+    status = await a.expect(is_queue_status(0x8301))
+    assert status.queueStatus.res == 0 and status.queueStatus.free == 0
+    a.send(get_owner(0x8302))
+    await a.nothing(is_queue_status(0x8302), wait=1)
+    assert not any(p.id == 0x8302 for _, p in env.radio.accepted)
+    env.radio.queue_freed()
+    await a.expect(is_response_to(0x8302))
+    a.close()
+
+
 TESTS = [
     test_config_served_from_cache,
     test_special_nonces,
@@ -568,6 +694,10 @@ TESTS = [
     test_resync_replay_not_rebroadcast,
     test_removed_node_leaves_history,
     test_reconnect_backs_off,
+    test_texts_paced,
+    test_rate_limited_text_not_echoed,
+    test_duty_cycle_refuses_waiting,
+    test_full_tx_queue_holds,
 ]
 
 
