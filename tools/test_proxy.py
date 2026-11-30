@@ -3,13 +3,18 @@
 # requires-python = ">=3.12"
 # dependencies = ["meshtastic"]
 # ///
-"""Integration tests: tasticsplitter between a fake radio and test clients.
+"""Integration tests: tasticsplitter between meshctl's fake Meshtastic radio
+and test clients.
 
 Builds nothing: run `cargo build` first, it uses target/debug/tasticsplitter.
+The radio is `fake-meshtastic` from meshctl's fakes: `$FAKE_MESHTASTIC`, or
+the one on the PATH.
 """
 import asyncio
+import json
 import logging
 import os
+import pathlib
 import random
 import shutil
 import socket
@@ -18,18 +23,170 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
+import urllib.request
 
-sys.path.insert(0, os.path.dirname(__file__))
-
-from fake_radio import BROADCAST, MY_NODE, FakeRadio, FrameReader, frame  # noqa: E402
-from meshtastic.protobuf import admin_pb2, mesh_pb2, portnums_pb2, telemetry_pb2  # noqa: E402
+from meshtastic.protobuf import admin_pb2, mesh_pb2, portnums_pb2, telemetry_pb2
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("test")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BINARY = os.path.join(ROOT, "target", "debug", "tasticsplitter")
+FAKE = os.environ.get("FAKE_MESHTASTIC") or shutil.which("fake-meshtastic")
 TIMEOUT = 5.0
+
+START1, START2 = 0x94, 0xC3
+BROADCAST = 0xFFFFFFFF
+# The fake radio's own node.
+MY_NODE = 0x1234ABCD
+ALICE, BOB = 0x22222222, 0x33333333
+
+# The radio as each test starts it: one client at a time, firmware 2.8 (its
+# slim node list and replay after want_config), and two nodes with what they
+# last told, replayed in the firmware's order: positions, device telemetry,
+# environment telemetry.
+NODE_FILE = f"""
+owner = "Fake Radio"
+owner_short = "FAKE"
+
+[fake]
+one_client = true
+firmware = "2.8.0.fake"
+
+[[fake.node]]
+id = "!{ALICE:08x}"
+long_name = "Alice"
+short_name = "ALI"
+hops_away = 1
+lat = 43.3311401
+lon = -8.4637327
+heard = "10m"
+
+[[fake.node]]
+id = "!{BOB:08x}"
+long_name = "Bob"
+short_name = "BOB"
+hops_away = 0
+heard = "1h"
+battery = 80
+temperature = 21.5
+"""
+
+
+def frame(payload: bytes) -> bytes:
+    return bytes([START1, START2]) + struct.pack(">H", len(payload)) + payload
+
+
+class FrameReader:
+    def __init__(self, reader: asyncio.StreamReader):
+        self.r = reader
+
+    async def read(self) -> bytes:
+        while True:
+            b = await self.r.readexactly(1)
+            if b[0] != START1:
+                continue
+            if (await self.r.readexactly(1))[0] != START2:
+                continue
+            (length,) = struct.unpack(">H", await self.r.readexactly(2))
+            return await self.r.readexactly(length)
+
+
+class FakeRadio:
+    """meshctl's fake-meshtastic, driven through its API and checked
+    through its events."""
+
+    def __init__(self):
+        self.dir = pathlib.Path(tempfile.mkdtemp(prefix="tasticsplitter-radio-"))
+        (self.dir / "node.toml").write_text(NODE_FILE)
+        self.port = 0
+        self.api = None
+        self.proc = None
+
+    async def start(self):
+        ready = self.dir / "ready.json"
+        ready.unlink(missing_ok=True)
+        self.proc = subprocess.Popen(
+            [FAKE, "--config", str(self.dir / "node.toml"), "--ready-file", str(ready), str(self.port)],
+            stdout=open(self.dir / "radio.log", "a"),
+            stderr=subprocess.STDOUT,
+        )
+        for _ in range(200):
+            if ready.exists():
+                break
+            await asyncio.sleep(0.05)
+        else:
+            raise TimeoutError("fake radio not ready")
+        ports = json.loads(ready.read_text())
+        self.port, self.api = ports["port"], ports["api"]
+
+    async def stop(self):
+        """Go away like a powered-off node."""
+        if self.proc:
+            self.proc.terminate()
+            self.proc.wait(timeout=5)
+            self.proc = None
+
+    def cleanup(self, keep: bool):
+        if keep:
+            log.error("radio log: %s", self.dir / "radio.log")
+        else:
+            shutil.rmtree(self.dir, ignore_errors=True)
+
+    def command(self, line: str) -> str:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.api}/command",
+            json.dumps({"line": line}).encode(),
+            {"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as answer:
+            said = json.load(answer)
+        log.info("  radio: %s -> %s", line, said)
+        return said
+
+    def events(self, kind: str) -> list[dict]:
+        """What the radio said so far, of these kinds (comma separated)."""
+        query = urllib.parse.urlencode({"kind": kind})
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.api}/events?{query}", timeout=5) as answer:
+            return json.load(answer)
+
+    # What tests ask of it.
+
+    @property
+    def want_configs(self) -> list[int]:
+        return [e["nonce"] for e in self.events("config_asked")]
+
+    @property
+    def connect_times(self) -> list[float]:
+        return [e["t_ms"] / 1000 for e in self.events("connected")]
+
+    def received_packets(self) -> list[dict]:
+        """Every packet a client sent, as protobuf JSON."""
+        return [e["message"]["packet"] for e in self.events("received") if "packet" in e["message"]]
+
+    def accepted(self) -> list[tuple[float, dict]]:
+        """(seconds, packet) for each packet the radio took."""
+        received = {e["n"]: e for e in self.events("received")}
+        return [
+            (e["t_ms"] / 1000, received[e["of"]]["message"]["packet"])
+            for e in self.events("accepted")
+        ]
+
+    # What happens to it.
+
+    def inject_text(self, text: str, src=ALICE, channel=0):
+        self.command(f"say #{channel} as !{src:08x} {text}")
+
+    def inject_telemetry(self, num: int, battery_level: int):
+        self.command(f"telemetry !{num:08x} battery={battery_level}")
+
+    def inject_nodeinfo(self, num: int, long_name: str):
+        self.command(f"node add id=!{num:08x} long_name={long_name} short_name={long_name[:4]}")
+
+
+def portnum(p: dict) -> str:
+    return p.get("decoded", {}).get("portnum", "")
 
 
 def free_port() -> int:
@@ -224,7 +381,7 @@ class Env:
     """A fake radio plus a proxy with two frontend ports."""
 
     async def __aenter__(self):
-        self.radio = FakeRadio(free_port())
+        self.radio = FakeRadio()
         await self.radio.start()
         self.ports = [free_port(), free_port()]
         self.data_dir = tempfile.mkdtemp(prefix="tasticsplitter-test-")
@@ -248,6 +405,7 @@ class Env:
         self.proc.terminate()
         self.proc.wait(timeout=5)
         await self.radio.stop()
+        self.radio.cleanup(keep=bool(exc[0]))
         if exc[0]:
             log.error("proxy log: %s", os.path.join(self.data_dir, "proxy.log"))
         else:
@@ -349,8 +507,8 @@ async def test_packet_without_id_gets_one(env: Env):
     a.send_text("no id", 0)
     status = await a.expect(lambda m: m.WhichOneof("payload_variant") == "queueStatus")
     assert status.queueStatus.mesh_packet_id != 0
-    sent = env.radio.received[-1].packet
-    assert sent.id == status.queueStatus.mesh_packet_id
+    sent = env.radio.received_packets()[-1]
+    assert sent["id"] == status.queueStatus.mesh_packet_id, sent
     a.close()
 
 
@@ -391,6 +549,7 @@ async def test_new_node_reaches_cache(env: Env):
     a = await env.client()
     env.radio.inject_nodeinfo(0x44444444, "Carol")
     await a.expect(lambda m: getattr(m.packet, "from") == 0x44444444)
+    await asyncio.sleep(0.3)
     b = await env.client(1, handshake=False)
     names = node_names(await b.handshake())
     assert names.get(0x44444444) == "Carol", names
@@ -454,7 +613,6 @@ async def test_admin_response_to_requester_only(env: Env):
 
 async def test_radio_loss_closes_clients(env: Env):
     a = await env.client()
-    port = env.radio.port
     await env.radio.stop()
     try:
         await a.expect(lambda m: False, timeout=3)
@@ -468,7 +626,6 @@ async def test_radio_loss_closes_clients(env: Env):
     except OSError:
         pass
 
-    env.radio.port = port
     await env.radio.start()
     await env.wait_listening(env.ports[0], timeout=15)
     b = await env.client()
@@ -479,15 +636,19 @@ async def test_radio_loss_closes_clients(env: Env):
 
 async def test_history_after_handshake(env: Env):
     c = await env.client(handshake=False)
-    # The radio's own replay, oldest first.
-    assert await history_after_handshake(c) == [
-        "position:22222222",
-        "telemetry:environment_metrics:33333333",
+    # The radio's own replay, oldest first: each node's packets carry when
+    # it was last heard, Bob an hour ago, Alice ten minutes.
+    history = await history_after_handshake(c)
+    assert history == [
         "telemetry:device_metrics:33333333:80",
-    ]
+        "telemetry:environment_metrics:33333333",
+        "position:22222222",
+    ], history
     # Split handshakes get no history, like from the radio.
-    assert await history_after_handshake(c, 69420) == []
-    assert await history_after_handshake(c, 69421) == []
+    history = await history_after_handshake(c, 69420)
+    assert history == [], history
+    history = await history_after_handshake(c, 69421)
+    assert history == [], history
     c.close()
 
 
@@ -495,8 +656,8 @@ async def test_history_does_not_rewind_nodes(env: Env):
     c = await env.client(handshake=False)
     stream = await c.handshake()
     alice = next(m.node_info for m in stream if m.node_info.num == 0x22222222)
-    # The radio says 10 minutes ago; its day-old position must not win.
-    assert time.time() - alice.last_heard < 3600, alice.last_heard
+    # The radio says 10 minutes ago; Bob's replay, an hour old, is not hers.
+    assert time.time() - alice.last_heard < 1800, alice.last_heard
     c.close()
 
 
@@ -506,7 +667,7 @@ async def test_history_follows_live_traffic(env: Env):
     await a.expect(lambda m: is_history(m) and describe(m).endswith(":42"))
     b = await env.client(1, handshake=False)
     history = await history_after_handshake(b)
-    assert history[-1] == "telemetry:device_metrics:33333333:42", history
+    assert "telemetry:device_metrics:33333333:42" in history, history
     assert "telemetry:device_metrics:33333333:80" not in history, history
     assert "telemetry:environment_metrics:33333333" in history, history
     a.close()
@@ -572,26 +733,26 @@ async def test_removed_node_leaves_history(env: Env):
 
 async def test_reconnect_backs_off(env: Env):
     """Somebody using the node directly is kicked out less and less often."""
-    times = env.radio.connect_times
 
-    async def take_over():
-        # The newest connection wins, so this kicks the proxy out.
-        _, w = await asyncio.open_connection("127.0.0.1", env.radio.port)
-        return w
-
-    async def proxy_back(count, timeout):
+    async def connections(count, timeout):
         for _ in range(int(timeout / 0.1)):
+            times = env.radio.connect_times
             if len(times) >= count:
-                return
+                return times
             await asyncio.sleep(0.1)
-        raise TimeoutError("proxy did not reconnect")
+        raise TimeoutError(f"no connection {count} to the radio")
 
+    held = []
     delays = []
     for _ in range(2):
-        await take_over()
-        kicked = len(times)
-        await proxy_back(kicked + 1, 20)
-        delays.append(times[kicked] - times[kicked - 1])
+        before = len(env.radio.connect_times)
+        # The newest connection wins, so this kicks the proxy out.
+        _, w = await asyncio.open_connection("127.0.0.1", env.radio.port)
+        held.append(w)
+        await connections(before + 1, 2)
+        times = await connections(before + 2, 20)
+        delays.append(times[before + 1] - times[before])
+    assert any(e.get("reason") == "taken_over" for e in env.radio.events("closed"))
     assert 4 <= delays[0] < 8, delays
     assert 9 <= delays[1] < 13, delays
 
@@ -608,10 +769,7 @@ async def test_texts_paced(env: Env):
         assert status.queueStatus.res == 0, status
         assert not any(is_nak(mine, RATE_LIMIT_EXCEEDED)(m) for m in got), got
         assert any(is_text(theirs)(m) for m in got), got
-    texts = [
-        t for t, p in env.radio.accepted
-        if p.decoded.portnum == portnums_pb2.TEXT_MESSAGE_APP
-    ]
+    texts = [t for t, p in env.radio.accepted() if portnum(p) == "TEXT_MESSAGE_APP"]
     assert len(texts) == 2 and texts[1] - texts[0] >= 2, texts
     a.close()
     b.close()
@@ -620,7 +778,7 @@ async def test_texts_paced(env: Env):
 async def test_rate_limited_text_not_echoed(env: Env):
     """A text the radio drops for its rate limit, despite a queued status,
     doesn't reach the other clients."""
-    env.radio.rate_limits[portnums_pb2.TEXT_MESSAGE_APP] = 5
+    env.radio.command("radio pace_text=5")
     a = await env.client()
     b = await env.client(1)
     a.send_text("kept", 0x8101)
@@ -635,7 +793,7 @@ async def test_rate_limited_text_not_echoed(env: Env):
 async def test_duty_cycle_refuses_waiting(env: Env):
     """Over the duty cycle, waiting packets are refused at once, and the
     radio's notification only reaches their sender."""
-    env.radio.duty_cycle_exceeded = True
+    env.radio.command("radio duty_cycle_wait=5")
     a = await env.client()
     b = await env.client(1)
     ids = (0x8201, 0x8202, 0x8203)
@@ -647,7 +805,7 @@ async def test_duty_cycle_refuses_waiting(env: Env):
         assert status and status.queueStatus.res == DUTY_CYCLE_LIMIT, (pid, got)
         assert any(is_nak(pid, DUTY_CYCLE_LIMIT)(m) for m in got), (pid, got)
     assert any(is_notification(m) and m.clientNotification.reply_id == ids[0] for m in got)
-    texts = [p for _, p in env.radio.accepted if p.decoded.portnum == portnums_pb2.TEXT_MESSAGE_APP]
+    texts = [p for p in env.radio.received_packets() if portnum(p) == "TEXT_MESSAGE_APP"]
     assert len(texts) == 1, texts
     await b.nothing(
         lambda m: is_notification(m)
@@ -660,16 +818,15 @@ async def test_duty_cycle_refuses_waiting(env: Env):
 
 async def test_full_tx_queue_holds(env: Env):
     """Nothing goes to the radio while its TX queue is full."""
-    env.radio.tx_drains = False
-    env.radio.tx_free = 1
+    env.radio.command("radio tx_queue_free=1")
     a = await env.client()
     a.send_text("last slot", 0x8301, to=0x22222222)
     status = await a.expect(is_queue_status(0x8301))
     assert status.queueStatus.res == 0 and status.queueStatus.free == 0
     a.send(get_owner(0x8302))
     await a.nothing(is_queue_status(0x8302), wait=1)
-    assert not any(p.id == 0x8302 for _, p in env.radio.accepted)
-    env.radio.queue_freed()
+    assert not any(p.get("id") == 0x8302 for p in env.radio.received_packets())
+    env.radio.command("radio tx_queue_free=null")
     await a.expect(is_response_to(0x8302))
     a.close()
 
@@ -704,6 +861,12 @@ TESTS = [
 async def main() -> int:
     if not os.path.exists(BINARY):
         log.error("%s not found, run `cargo build` first", BINARY)
+        return 1
+    if not FAKE or not os.path.exists(FAKE):
+        log.error(
+            "fake-meshtastic not found: set FAKE_MESHTASTIC or put it on the PATH "
+            "(meshctl's release archive meshctl-fakes-*, or `cargo build -p meshctl-fakes` there)"
+        )
         return 1
     failed = []
     for test in TESTS:

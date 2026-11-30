@@ -239,13 +239,22 @@ cleanly on `systemctl stop`.
 
 Unit tests: `cargo test`.
 
-Integration tests run the proxy between a fake radio
-(`tools/fake_radio.py`) and test clients. They need `uv` and use
-`target/debug/tasticsplitter`, so build it first:
+Integration tests run the proxy between a fake radio and test clients.
+The radio is `fake-meshtastic`, from
+[meshctl's fakes](https://meshctl.ogarcia.me/fakes.html): it plays the
+firmware's client API, per-connection rate limits, duty cycle, TX queue
+and 2.8 history replay included, and the tests check what it received
+and when through its events API. Take it from a meshctl release
+(`meshctl-fakes-*.tar.gz`) or build it in meshctl's repository with
+`cargo build -p meshctl-fakes`, then put it on the `PATH` or point
+`FAKE_MESHTASTIC` at it.
+
+The tests need `uv` and use `target/debug/tasticsplitter`, so build it
+first:
 
 ```bash
 cargo build
-uv run tools/test_proxy.py
+FAKE_MESHTASTIC=/path/to/fake-meshtastic uv run tools/test_proxy.py
 ```
 
 Each test gets a fresh fake radio and proxy on ephemeral ports.
@@ -266,7 +275,7 @@ Each test gets a fresh fake radio and proxy on ephemeral ports.
 | `admin_response_to_requester_only` | An admin response only reaches the client that asked |
 | `radio_loss_closes_clients` | Losing the radio closes clients and the frontend; it comes back with the radio |
 | `history_after_handshake` | The packet history follows a full `want_config`, oldest first, and not the split ones |
-| `history_does_not_rewind_nodes` | A day-old history packet doesn't turn back a node's last heard |
+| `history_does_not_rewind_nodes` | Older history packets don't turn back a node's last heard |
 | `history_follows_live_traffic` | Newer telemetry replaces the old one in the history; other metrics stay |
 | `reconnect_backs_off` | A client that takes the node over is kicked out after 5 s, then 10 s |
 | `resync_replay_not_rebroadcast` | The radio's history replay after a re-read doesn't reach connected clients |
@@ -276,10 +285,12 @@ Each test gets a fresh fake radio and proxy on ephemeral ports.
 | `duty_cycle_refuses_waiting` | Over the duty cycle, waiting packets get `DUTY_CYCLE_LIMIT` at once; the notification only reaches their sender |
 | `full_tx_queue_holds` | Nothing reaches the radio while its TX queue is full, until it frees up |
 
-The fake radio also runs standalone:
+To try the proxy by hand, run the fake radio on its own (it listens on
+4403, as a real one) and put the proxy in front of it; its panel, at
+`http://127.0.0.1:4404/`, has its nodes talk:
 
 ```bash
-uv run tools/fake_radio.py --port 4403 --inject 10
+fake-meshtastic
 ```
 
 ## Container
