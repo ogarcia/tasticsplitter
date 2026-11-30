@@ -5,10 +5,17 @@ use clap::Parser;
 use crate::core::{Backend, CoreConfig};
 use crate::store::Retention;
 
+/// The version CI stamps on a release build, a plain number; `dev` for a
+/// local build.
+const VERSION: &str = match option_env!("TASTICSPLITTER_VERSION") {
+    Some(version) => version,
+    None => "dev",
+};
+
 #[derive(Parser, Debug)]
 #[command(
     name = "tasticsplitter",
-    version,
+    version = VERSION,
     about = "Meshtastic client multiplexer with cache"
 )]
 pub struct Cli {
