@@ -1872,9 +1872,13 @@ for (const id of ["st-ours", "f-ours"]) {
       if (on) localStorage.setItem("tasticsplitter.ours", "yes");
       else localStorage.removeItem("tasticsplitter.ours");
     } catch {}
+    // Both lists start again, whichever is shown: the other reads itself
+    // anew with the switch as it is when it is shown.
     preview = [];
+    packets = [];
+    chosenSeq = null;
     if (current === "status") refresh("preview");
-    if (current === "traffic") reloadPackets();
+    if (current === "traffic") refresh("packets");
   });
 }
 
