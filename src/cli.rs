@@ -7,10 +7,24 @@ use crate::store::Retention;
 
 /// The version CI stamps on a release build, a plain number; `dev` for a
 /// local build.
-const VERSION: &str = match option_env!("TASTICSPLITTER_VERSION") {
+pub const VERSION: &str = match option_env!("TASTICSPLITTER_VERSION") {
     Some(version) => version,
     None => "dev",
 };
+
+/// The commit built, short (a `+` after it: with changes not committed),
+/// when the build knew it.
+pub const COMMIT: Option<&str> = option_env!("TASTICSPLITTER_COMMIT");
+
+/// What the panel says it is: the release and its commit, or for a local
+/// build the commit alone, which tells builds apart where `dev` does not.
+pub fn version_said() -> String {
+    match (VERSION, COMMIT) {
+        ("dev", Some(commit)) => commit.to_owned(),
+        (version, Some(commit)) => format!("{version} · {commit}"),
+        (version, None) => version.to_owned(),
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -107,9 +121,43 @@ pub struct Cli {
         env = "TASTICSPLITTER_CLIENTS_RETENTION_DAYS"
     )]
     pub clients_retention_days: u32,
+
+    /// Address of the web panel and its API. Only this machine by
+    /// default: serving it anywhere else is a decision to make, not a
+    /// default to inherit
+    #[cfg(feature = "panel")]
+    #[arg(
+        long,
+        default_value = "127.0.0.1:4480",
+        env = "TASTICSPLITTER_PANEL_LISTEN"
+    )]
+    pub panel_listen: std::net::SocketAddr,
+
+    /// A token the panel asks for, in its login page or in the
+    /// X-Tasticsplitter-Token header. Without one the panel is open to
+    /// whoever reaches it: leave it on localhost, or put a proxy with its
+    /// own authentication in front
+    #[cfg(feature = "panel")]
+    #[arg(long, env = "TASTICSPLITTER_PANEL_TOKEN", hide_env_values = true)]
+    pub panel_token: Option<String>,
+
+    /// Do not serve the web panel, whatever the address and token given
+    /// (the panel image sets an address of its own)
+    #[cfg(feature = "panel")]
+    #[arg(long, env = "TASTICSPLITTER_NO_PANEL")]
+    pub no_panel: bool,
 }
 
 impl Cli {
+    /// How to serve the panel, unless it is not to be served.
+    #[cfg(feature = "panel")]
+    pub fn panel_config(&self) -> Option<crate::panel::PanelConfig> {
+        (!self.no_panel).then(|| crate::panel::PanelConfig {
+            listen: self.panel_listen,
+            token: self.panel_token.clone(),
+        })
+    }
+
     pub fn into_config(self) -> anyhow::Result<CoreConfig> {
         let backend = match (self.serial, self.tcp_backend_host) {
             (Some(path), None) => Backend::Serial {
@@ -135,5 +183,33 @@ impl Cli {
             resync_minutes: self.resync_minutes,
             reconnect_max: std::time::Duration::from_secs(self.reconnect_max_seconds),
         })
+    }
+}
+
+#[cfg(all(test, feature = "panel"))]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(
+            ["tasticsplitter", "--tcp-backend-host", "radio"]
+                .iter()
+                .chain(args),
+        )
+    }
+
+    #[test]
+    fn the_panel_is_served_on_localhost_by_default() {
+        let panel = parse(&[]).unwrap().panel_config().unwrap();
+        assert_eq!(panel.listen, "127.0.0.1:4480".parse().unwrap());
+        assert_eq!(panel.token, None);
+    }
+
+    #[test]
+    fn unless_told_not_to() {
+        assert!(parse(&["--no-panel"]).unwrap().panel_config().is_none());
+        // Even with an address given, as the panel image gives one.
+        let cli = parse(&["--no-panel", "--panel-listen", "0.0.0.0:4480"]).unwrap();
+        assert!(cli.panel_config().is_none());
     }
 }

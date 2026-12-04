@@ -123,15 +123,23 @@ newer than the protobufs it was built with reach the clients intact.
 ## Build
 
 Each [release](https://github.com/ogarcia/tasticsplitter/releases) has
-static binaries for Linux on x86_64 and aarch64, ready to run (see
-[Releases](#releases)). To build it yourself:
+static binaries for Linux on x86_64 and aarch64, ready to run, with the
+web panel and without it (see [Releases](#releases)). To build it
+yourself:
 
 ```bash
 cargo build --release
 ```
 
 The binary is at `target/release/tasticsplitter`. A build of your own says
-`dev` as its version.
+`dev` as its version. Add `--features panel` for the web panel (see
+[Panel](#panel)); it about doubles the size of the binary (some 12 MB
+against 6 MB, static and stripped).
+
+The Meshtastic protobufs are vendored under `protobufs/` (which upstream
+revision is in `protobufs/UPSTREAM_REV`) and generated at build time in
+pure Rust: no `protoc` is needed. `tools/update-protobufs.sh <revision>`
+replaces them with those of another revision.
 
 ## Usage
 
@@ -172,6 +180,9 @@ Clients then connect to the proxy as they would to a network node, e.g.
 | `TASTICSPLITTER_RESYNC_MINUTES` | Minutes between full re-reads of the radio's config, 0 = only when it changes (default: 60) |
 | `TASTICSPLITTER_MESSAGES_RETENTION_DAYS` | Days to keep stored messages, 0 = forever (default: 0) |
 | `TASTICSPLITTER_CLIENTS_RETENTION_DAYS` | Days a client may stay away before it is forgotten, 0 = never (default: 180) |
+| `TASTICSPLITTER_PANEL_LISTEN` | Address of the [panel](#panel) (default: 127.0.0.1:4480; panel builds only) |
+| `TASTICSPLITTER_PANEL_TOKEN` | Token the panel asks for; none = open (panel builds only) |
+| `TASTICSPLITTER_NO_PANEL` | Don't serve the panel (panel builds only) |
 
 ### Sharing the node with direct clients
 
@@ -193,6 +204,71 @@ At startup and every 24 hours the proxy purges the SQLite database
 the freed space with an incremental vacuum. Messages expire by local
 arrival time. A client forgotten after the clients retention is treated
 as new when it comes back.
+
+### Panel
+
+Built with `--features panel`, the binary also serves a web panel with
+what only the splitter knows: the radio as it sees it (connected or
+waiting to retry and why, firmware, its TX queue, its channels and how
+they are encrypted and bridged to MQTT, the health reports it sends about
+itself), the apps on each frontend port (where they connect from, what
+they have yet to get), the nodes it caches and the messages it keeps,
+read as conversations (to answer, use an app: the panel sends nothing).
+Its whole configuration is shown too, every part of it field by field as
+the protobufs describe it (secrets, such as channel keys, passwords and
+its private key, never: only whether they are set), and any node opens
+with everything its node database entry says, its last telemetry of each
+kind, who it hears and is heard by, and its last packets.
+
+It also keeps, in memory and only in this build, what went through since
+it started: a log of the last 2000 packets, heard or sent, each decoded in
+a line (texts, positions, telemetry, traceroutes, ACKs and NAKs...) with
+its signal and hops and, for those the apps sent, what became of them;
+counters by port, channel, node, hops and hour; the traceroutes and
+neighbour reports the radio got; and the splitter's own activity, the
+last 1000 things it logged from INFO up (the radio connecting or lost,
+apps coming and going, commands from the panel...), whatever
+`--log-level` the console has. It needs no map tiles nor anything else
+from the Internet. It is at
+`http://127.0.0.1:4480/` unless told otherwise; to reach it from other
+machines, or not to serve it at all:
+
+```bash
+tasticsplitter --tcp-backend-host 192.168.1.100 --panel-listen 0.0.0.0:4480
+tasticsplitter --tcp-backend-host 192.168.1.100 --no-panel
+```
+
+`--no-panel` wins over any address or token given. In the full
+[container image](#container) the panel listens on every address of the
+container (`TASTICSPLITTER_PANEL_LISTEN=0.0.0.0:4480`), so it is reached
+only where port 4480 is published; `TASTICSPLITTER_NO_PANEL=true` turns
+it off.
+
+From it the radio can also be told to read its configuration again, set
+its clock, reboot, forget a node or empty its node database (none of it
+goes on the air), and the splitter's database looked after: its size and
+what it keeps, a copy to download, its free space given back, old
+messages deleted and app identities forgotten. Factory resets are left to
+the official apps.
+
+It keeps itself current: `/api/v1/events` streams what changes as it
+changes (server-sent events), and the page reads again what it names.
+Everything it shows comes from that HTTP API under `/api/v1`, documented
+at `/api/docs` ([Scalar](https://scalar.com), served from the binary
+itself: it needs no Internet) and described at `/api/openapi.json`.
+
+Without a token the panel and its API are open to whoever reaches them:
+leave it on `127.0.0.1`, which is why that is the default, or put a proxy with
+its own authentication in front. With `--panel-token` (or
+`TASTICSPLITTER_PANEL_TOKEN`) the panel asks for it on a login page, and
+the API in the `X-Tasticsplitter-Token` header:
+
+```bash
+curl -H 'X-Tasticsplitter-Token: s3cret' http://127.0.0.1:4480/api/v1/radio
+```
+
+The reference and its document stay open: they tell how to ask, not what
+the splitter knows.
 
 ### Running as a systemd service
 
@@ -263,10 +339,14 @@ cargo build
 FAKE_MESHTASTIC=/path/to/fake-meshtastic uv run tools/test_proxy.py
 ```
 
+Build with `cargo build --features panel` to test the panel too.
+
 Each test gets a fresh fake radio and proxy on ephemeral ports.
 
 | Test | Checks |
 |---|---|
+| `panel_commands_reach_the_radio_alone` | A node removed and a reboot from the panel reach the radio as admin messages; the node goes from the panel's nodes and no app gets the radio's answers (panel builds only) |
+| `panel_sees_what_the_core_sees` | The panel's API shows the radio, its nodes, the apps connected and the messages kept, and its event stream tells of a new message (only built with `--features panel`, skipped otherwise) |
 | `config_served_from_cache` | Two clients get the full config with their own nonce; the radio sees a single `want_config` |
 | `special_nonces` | 69420 leaves out other nodes; 69421 sends only node infos |
 | `incoming_text_fans_out` | A message from the mesh reaches every client |
@@ -301,20 +381,33 @@ fake-meshtastic
 
 ## Container
 
+The image comes in two flavours:
+
+- **full**, with the [web panel](#panel) listening on port 4480 of the
+  container (publish it to reach it, and give it a token if it is reached
+  by more than you);
+- **slim**, the proxy alone, a binary half the size.
+
+| Tag | Flavour |
+| --- | --- |
+| `latest`, `master`, `12` | full (`master` is an alias of `latest`, kept for those who follow it) |
+| `slim`, `12-slim` | slim |
+
 A multi-stage `Containerfile` is included. Built locally, it compiles the
-binary from source:
+binary from source; the full flavour is the default, `--target slim`
+builds the other:
 
 ```bash
 docker build -t tasticsplitter -f Containerfile .
+docker build --target slim -t tasticsplitter:slim -f Containerfile .
 docker run --rm tasticsplitter --help
 ```
 
-Each release compiles static musl binaries for amd64 and arm64 on native
-runners (with a cargo cache) and injects them with `--build-arg
-BUILDER=prebuilt`, publishing a multi-arch image to
-`ghcr.io/ogarcia/tasticsplitter` tagged with its version (`12`), `latest`
-and `master` (an alias of `latest`, kept for those who follow it). Base
-image versions live in `versions.env`.
+Each release compiles static musl binaries of both flavours for amd64 and
+arm64 on native runners (with a cargo cache) and injects them with
+`--build-arg BUILDER=prebuilt`, publishing both multi-arch images to
+`ghcr.io/ogarcia/tasticsplitter`. Base image versions live in
+`versions.env`.
 
 ### Serial device in a rootless container
 
@@ -338,6 +431,8 @@ AddDevice=/dev/serial/by-id/your-device-id:/dev/ttyUSB0
 GroupAdd=keep-groups
 Environment=TASTICSPLITTER_SERIAL_PORT=/dev/ttyUSB0
 PublishPort=4403:4403
+# The panel (full image); leave it out not to reach it from outside
+PublishPort=127.0.0.1:4480:4480
 Volume=tasticsplitter.volume:/var/lib/tasticsplitter
 
 [Service]
@@ -361,7 +456,10 @@ a plain number that goes up by one each time (`1`, `2`, `3`…), as
 systemd's. Once the checks pass, CI tags it, publishes a GitHub release
 with static binaries for `x86_64-unknown-linux-musl` and
 `aarch64-unknown-linux-musl` (and their `SHA256SUMS`) and the commits
-since the last one, and pushes its container image. `tasticsplitter
+since the last one, and pushes its container images. Binaries and images
+come with the web panel (`tasticsplitter-12-<target>.tar.gz`, image
+`latest`) and without it (`tasticsplitter-12-slim-<target>.tar.gz`, image
+`slim`). `tasticsplitter
 --version` says which one a binary is.
 
 Pushes that only touch the docs, the tests or the tools make no release.

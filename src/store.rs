@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use sqlx::SqlitePool;
@@ -8,6 +8,8 @@ use sqlx::sqlite::{SqliteAutoVacuum, SqliteConnectOptions, SqlitePoolOptions};
 /// gets the ones it missed, and the cursor of each client identity.
 pub struct Store {
     pool: SqlitePool,
+    /// Where it is; backups are made next to it.
+    path: PathBuf,
 }
 
 /// A message to store.
@@ -29,6 +31,48 @@ pub struct NewMessage<'a> {
 pub struct Retention {
     pub messages_days: u32,
     pub clients_days: u32,
+}
+
+/// A stored message, as the panel lists it.
+#[derive(Debug, sqlx::FromRow)]
+#[cfg_attr(not(feature = "panel"), allow(dead_code))]
+pub struct StoredMessage {
+    pub id: i64,
+    pub received_at: i64,
+    pub from_node: i64,
+    pub to_node: i64,
+    pub channel: i64,
+    pub packet_id: i64,
+    pub text: String,
+    pub origin_port: Option<i64>,
+    /// The FromRadio it came in, as kept for the apps.
+    pub frame: Vec<u8>,
+}
+
+/// A client identity (a frontend port) the database remembers.
+#[derive(Debug, sqlx::FromRow)]
+#[cfg_attr(not(feature = "panel"), allow(dead_code))]
+pub struct KnownClient {
+    pub port: i64,
+    pub last_seen_id: i64,
+    pub last_connected_at: i64,
+    /// Messages above its cursor it would get if it connected now.
+    pub missed: i64,
+}
+
+/// What the database holds, for the panel.
+#[derive(Debug)]
+#[cfg_attr(not(feature = "panel"), allow(dead_code))]
+pub struct DbStats {
+    /// Its size, in bytes, free pages included.
+    pub size: i64,
+    /// Bytes in pages freed and not given back yet.
+    pub free: i64,
+    pub messages: i64,
+    /// Unix times the oldest and newest message arrived at.
+    pub oldest: Option<i64>,
+    pub newest: Option<i64>,
+    pub clients: i64,
 }
 
 #[derive(Debug, Default)]
@@ -53,7 +97,10 @@ impl Store {
             .await
             .context("failed to open SQLite database")?;
 
-        let store = Self { pool };
+        let store = Self {
+            pool,
+            path: path.as_ref().to_path_buf(),
+        };
         store.migrate().await?;
         Ok(store)
     }
@@ -137,7 +184,40 @@ impl Store {
         .await?)
     }
 
+    /// Up to `limit` messages below `before` (all when `None`), newest
+    /// first.
+    #[cfg_attr(not(feature = "panel"), allow(dead_code))]
+    pub async fn recent_messages(
+        &self,
+        before: Option<i64>,
+        limit: u32,
+    ) -> Result<Vec<StoredMessage>> {
+        Ok(sqlx::query_as(
+            "SELECT id, received_at, from_node, to_node, channel, packet_id, text, origin_port, frame
+             FROM messages WHERE id < ?1 ORDER BY id DESC LIMIT ?2",
+        )
+        .bind(before.unwrap_or(i64::MAX))
+        .bind(i64::from(limit))
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     // --- Clients ---
+
+    /// Every client identity remembered, by port, with how many messages it
+    /// has yet to get (not counting those it sent itself).
+    #[cfg_attr(not(feature = "panel"), allow(dead_code))]
+    pub async fn known_clients(&self) -> Result<Vec<KnownClient>> {
+        Ok(sqlx::query_as(
+            "SELECT c.port, c.last_seen_id, c.last_connected_at,
+                    (SELECT COUNT(*) FROM messages m
+                     WHERE m.id > c.last_seen_id
+                       AND (m.origin_port IS NULL OR m.origin_port != c.port)) AS missed
+             FROM clients c ORDER BY c.port",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
 
     /// Last message id seen by the client on `port`, `None` if new.
     pub async fn client_cursor(&self, port: u16) -> Result<Option<i64>> {
@@ -168,6 +248,94 @@ impl Store {
     }
 
     // --- Maintenance ---
+
+    #[cfg_attr(not(feature = "panel"), allow(dead_code))]
+    pub async fn stats(&self) -> Result<DbStats> {
+        let page_size: i64 = sqlx::query_scalar("PRAGMA page_size")
+            .fetch_one(&self.pool)
+            .await?;
+        let pages: i64 = sqlx::query_scalar("PRAGMA page_count")
+            .fetch_one(&self.pool)
+            .await?;
+        let free: i64 = sqlx::query_scalar("PRAGMA freelist_count")
+            .fetch_one(&self.pool)
+            .await?;
+        let (messages, oldest, newest): (i64, Option<i64>, Option<i64>) =
+            sqlx::query_as("SELECT COUNT(*), MIN(received_at), MAX(received_at) FROM messages")
+                .fetch_one(&self.pool)
+                .await?;
+        let clients: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clients")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(DbStats {
+            size: pages * page_size,
+            free: free * page_size,
+            messages,
+            oldest,
+            newest,
+            clients,
+        })
+    }
+
+    /// Delete the messages that arrived before `before` (unix time), or
+    /// all of them; only a node's, if given: those it sent and those sent
+    /// to it alone. Returns how many went.
+    #[cfg_attr(not(feature = "panel"), allow(dead_code))]
+    pub async fn delete_messages(&self, before: Option<i64>, node: Option<u32>) -> Result<u64> {
+        Ok(sqlx::query(
+            "DELETE FROM messages WHERE received_at < ?1
+                AND (?2 IS NULL OR from_node = ?2 OR to_node = ?2)",
+        )
+        .bind(before.unwrap_or(i64::MAX))
+        .bind(node.map(i64::from))
+        .execute(&self.pool)
+        .await?
+        .rows_affected())
+    }
+
+    /// Forget a client identity: if it comes back it is treated as new.
+    /// Returns whether there was one.
+    #[cfg_attr(not(feature = "panel"), allow(dead_code))]
+    pub async fn forget_client(&self, port: u16) -> Result<bool> {
+        Ok(sqlx::query("DELETE FROM clients WHERE port = ?1")
+            .bind(i64::from(port))
+            .execute(&self.pool)
+            .await?
+            .rows_affected()
+            > 0)
+    }
+
+    /// Rebuild the database, giving back all the space freed.
+    #[cfg_attr(not(feature = "panel"), allow(dead_code))]
+    pub async fn vacuum(&self) -> Result<()> {
+        sqlx::query("VACUUM").execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// A consistent copy of the whole database, as a file's bytes. It is
+    /// written next to the database (or in the temporary directory for one
+    /// in memory) and taken away once read.
+    #[cfg_attr(not(feature = "panel"), allow(dead_code))]
+    pub async fn backup(&self) -> Result<Vec<u8>> {
+        let dir = self
+            .path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map_or_else(std::env::temp_dir, Path::to_path_buf);
+        let copy = dir.join(format!(
+            "state.db.backup-{}-{:08x}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        sqlx::query("VACUUM INTO ?1")
+            .bind(copy.to_string_lossy().into_owned())
+            .execute(&self.pool)
+            .await
+            .context("failed to copy the database")?;
+        let bytes = tokio::fs::read(&copy).await;
+        let _ = tokio::fs::remove_file(&copy).await;
+        Ok(bytes?)
+    }
 
     /// Purge rows older than the given retention (in days; 0 keeps them
     /// forever) and give the freed space back.
@@ -244,6 +412,72 @@ mod tests {
             .collect();
         assert_eq!(ids, vec![a, c]);
         assert_eq!(store.missed_frames(c, 4403).await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn recent_messages_page_backwards() {
+        let store = open_memory().await;
+        let mut ids = Vec::new();
+        for text in ["a", "b", "c"] {
+            ids.push(store.insert_message(&message(text, None)).await.unwrap());
+        }
+        let page: Vec<String> = store
+            .recent_messages(None, 2)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.text)
+            .collect();
+        assert_eq!(page, ["c", "b"]);
+        let rest = store.recent_messages(Some(ids[1]), 2).await.unwrap();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].text, "a");
+    }
+
+    #[tokio::test]
+    async fn known_clients_count_what_they_missed() {
+        let store = open_memory().await;
+        store.advance_client_cursor(4403, 0).await.unwrap();
+        store.insert_message(&message("a", None)).await.unwrap();
+        store
+            .insert_message(&message("mine", Some(4403)))
+            .await
+            .unwrap();
+        let clients = store.known_clients().await.unwrap();
+        assert_eq!(clients.len(), 1);
+        assert_eq!((clients[0].port, clients[0].missed), (4403, 1));
+    }
+
+    #[tokio::test]
+    async fn maintenance_from_the_panel() {
+        let store = open_memory().await;
+        store.insert_message(&message("a", None)).await.unwrap();
+        store.insert_message(&message("b", None)).await.unwrap();
+        store.advance_client_cursor(4403, 2).await.unwrap();
+        let stats = store.stats().await.unwrap();
+        assert_eq!((stats.messages, stats.clients), (2, 1));
+        assert!(stats.size > 0 && stats.oldest.is_some());
+
+        // A backup is a SQLite database with the same messages.
+        let copy = store.backup().await.unwrap();
+        assert!(copy.starts_with(b"SQLite format 3\0"));
+
+        // Nothing arrived before the epoch; everything before the end of time.
+        assert_eq!(store.delete_messages(Some(0), None).await.unwrap(), 0);
+        // A node's: what it sent and what was sent to it alone.
+        let to_node_7 = NewMessage {
+            to_node: 7,
+            ..message("c", Some(4403))
+        };
+        store.insert_message(&to_node_7).await.unwrap();
+        assert_eq!(store.delete_messages(None, Some(9)).await.unwrap(), 0);
+        assert_eq!(store.delete_messages(None, Some(7)).await.unwrap(), 1);
+        assert_eq!(store.delete_messages(None, None).await.unwrap(), 2);
+        assert!(store.forget_client(4403).await.unwrap());
+        assert!(!store.forget_client(4403).await.unwrap());
+        store.vacuum().await.unwrap();
+        let stats = store.stats().await.unwrap();
+        assert_eq!((stats.messages, stats.clients, stats.free), (0, 0, 0));
     }
 
     #[tokio::test]

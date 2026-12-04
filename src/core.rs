@@ -1,17 +1,19 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::proto::{self as pb, from_radio, mesh_packet, to_radio};
 use anyhow::Result;
-use meshtastic::Message;
-use meshtastic::protobufs::{self as pb, from_radio, mesh_packet, to_radio};
-use tokio::sync::{mpsc, watch};
+use prost::Message;
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::time::{Duration, Instant};
 
 use crate::backend::{self, RadioIo};
 use crate::frontend::tcp::{ClientEvent, ClientId, TcpFrontend};
 use crate::outbox::{Outbox, Outgoing};
 use crate::store::{NewMessage, Retention, Store};
+use crate::traffic::{Origin, Traffic};
 
 /// want_config nonces with a meaning of their own: only the config (no
 /// other nodes), or only the node database.
@@ -79,6 +81,221 @@ struct Client {
     tx: mpsc::UnboundedSender<Vec<u8>>,
     port: u16,
     ready: bool,
+    peer: SocketAddr,
+    /// Unix time it connected at.
+    connected_at: i64,
+}
+
+/// What the panel asks the core. The core answers from its own loop, so
+/// the panel sees exactly what the core sees, and nothing is kept up to
+/// date for it while nobody asks. Without the panel nobody ever does.
+#[cfg_attr(not(feature = "panel"), allow(dead_code))]
+pub enum Query {
+    Radio(oneshot::Sender<RadioView>),
+    Connections(oneshot::Sender<Vec<ConnectionView>>),
+    /// Each with whether the radio said it keeps it when last read.
+    Nodes(oneshot::Sender<Vec<(pb::NodeInfo, bool)>>),
+    /// Something to do, answered once it is under way.
+    Command(Command, oneshot::Sender<Result<(), CommandError>>),
+    /// The packet log, newest first.
+    #[cfg(feature = "panel")]
+    Packets(
+        crate::traffic::Filter,
+        oneshot::Sender<Vec<crate::traffic::Packet>>,
+    ),
+    /// One packet of the log, by its place in it.
+    #[cfg(feature = "panel")]
+    Packet(u64, oneshot::Sender<Option<crate::traffic::Packet>>),
+    #[cfg(feature = "panel")]
+    Stats(oneshot::Sender<crate::traffic::Stats>),
+    #[cfg(feature = "panel")]
+    Health(oneshot::Sender<crate::traffic::Health>),
+    /// The radio's configuration as cached: every part of it, as it came.
+    #[cfg(feature = "panel")]
+    Config(oneshot::Sender<RadioConfig>),
+    /// A node: as in the node database, if it is, and what was heard of it.
+    #[cfg(feature = "panel")]
+    Node(
+        u32,
+        oneshot::Sender<(Option<pb::NodeInfo>, crate::traffic::NodeTraffic)>,
+    ),
+}
+
+/// The radio's configuration as the core caches it.
+#[cfg(feature = "panel")]
+#[derive(Default)]
+pub struct RadioConfig {
+    /// Its own node's user: names, model, role, public key.
+    pub owner: Option<pb::User>,
+    /// The parts of its want_config answer that are not nodes, in order.
+    pub items: Vec<from_radio::PayloadVariant>,
+}
+
+/// What the panel may ask the radio to do: nothing that goes on the air.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "panel"), allow(dead_code))]
+pub enum Command {
+    /// Read its configuration and node database again.
+    Resync,
+    /// Set its clock to the splitter's.
+    SetTime,
+    /// Reboot it; the splitter reconnects on its own.
+    Reboot,
+    /// Remove a node from its node database.
+    RemoveNode(u32),
+    /// Empty its node database, favourites kept.
+    ResetNodeDb,
+}
+
+/// Why a command was not done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "panel"), allow(dead_code))]
+pub enum CommandError {
+    /// There is no radio session to do it in.
+    RadioDown,
+    /// The node is not in its node database.
+    UnknownNode,
+    /// The node is the radio itself.
+    OwnNode,
+}
+
+/// How long the radio waits before rebooting when the panel asks.
+const REBOOT_DELAY_SECS: i32 = 2;
+
+/// What changed, for the panel's live view: it asks again for what it
+/// shows of it. Nobody listens without the panel, and then sending costs
+/// nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "panel"), allow(dead_code))]
+pub enum Event {
+    /// Its state, configuration, TX queue or waiting packets.
+    Radio,
+    /// An app connected, finished its handshake or left.
+    Clients,
+    /// The node database.
+    Nodes,
+    /// A text message was stored, with this id.
+    Message(i64),
+    /// A packet went into the log, at this place.
+    Packet(u64),
+}
+
+/// Events a slow panel may fall behind by before it is told to read
+/// everything again.
+const EVENTS_BACKLOG: usize = 256;
+
+/// Where the core is with the radio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "panel"), allow(dead_code))]
+pub enum RadioState {
+    Connecting,
+    /// Connected, reading its configuration for the first time.
+    Syncing,
+    /// Connected and its configuration cached: clients are served.
+    Up,
+    /// Lost or never reached; waiting to try again.
+    Waiting,
+}
+
+/// The radio as the core sees it.
+#[cfg_attr(not(feature = "panel"), allow(dead_code))]
+pub struct RadioView {
+    pub backend: String,
+    pub state: RadioState,
+    /// Why the last connection attempt failed, while waiting.
+    pub last_error: Option<String>,
+    /// Unix time of the next attempt, while waiting.
+    pub next_attempt: Option<i64>,
+    /// Unix time the current session got its configuration at.
+    pub up_since: Option<i64>,
+    /// Reading its configuration right now.
+    pub syncing: bool,
+    /// Times the radio was lost since the start.
+    pub losses: u32,
+    pub my_node_num: Option<u32>,
+    pub long_name: Option<String>,
+    pub short_name: Option<String>,
+    pub firmware: Option<String>,
+    pub hw_model: Option<String>,
+    pub nodes: usize,
+    /// The radio's TX queue as it last reported it.
+    pub queue_free: u32,
+    pub queue_max: u32,
+    /// Client packets waiting for the radio to take them.
+    pub waiting: usize,
+    pub channels: Vec<ChannelView>,
+    /// Region and modem preset, as the firmware names them.
+    pub region: Option<String>,
+    pub preset: Option<String>,
+}
+
+/// A channel of the radio.
+#[cfg_attr(not(feature = "panel"), allow(dead_code))]
+pub struct ChannelView {
+    pub index: u32,
+    pub name: String,
+    pub primary: bool,
+    pub encryption: Encryption,
+    /// Sends what it hears on it to MQTT.
+    pub uplink: bool,
+    /// Puts what MQTT has on it on the air.
+    pub downlink: bool,
+}
+
+/// How a channel is encrypted; its key is never told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "panel"), allow(dead_code))]
+pub enum Encryption {
+    None,
+    /// The well known default key: anybody reads it.
+    Default,
+    /// One of the well known keys derived from the default one.
+    Simple,
+    /// A key of its own.
+    Key,
+}
+
+/// A modem preset's name; by number if newer than the protobufs here.
+fn preset_name(preset: i32) -> String {
+    pb::config::lo_ra_config::ModemPreset::try_from(preset).map_or_else(
+        |_| format!("PRESET_{preset}"),
+        |p| p.as_str_name().to_owned(),
+    )
+}
+
+/// A LoRa region's name; by number if newer than the protobufs here.
+fn region_name(region: i32) -> String {
+    pb::config::lo_ra_config::RegionCode::try_from(region).map_or_else(
+        |_| format!("REGION_{region}"),
+        |r| r.as_str_name().to_owned(),
+    )
+}
+
+/// `LONG_FAST` as the apps write it: `LongFast`.
+fn camel(name: &str) -> String {
+    name.split('_')
+        .map(|w| {
+            let mut c = w.chars();
+            match c.next() {
+                Some(first) => first
+                    .to_uppercase()
+                    .chain(c.flat_map(char::to_lowercase))
+                    .collect(),
+                None => String::new(),
+            }
+        })
+        .collect()
+}
+
+/// A live client connection.
+#[cfg_attr(not(feature = "panel"), allow(dead_code))]
+pub struct ConnectionView {
+    pub id: u64,
+    pub port: u16,
+    pub peer: SocketAddr,
+    pub connected_at: i64,
+    /// Finished its want_config, so it gets traffic.
+    pub ready: bool,
 }
 
 /// A packet a client sent, keyed by its packet id.
@@ -109,6 +326,10 @@ struct ConfigCache {
     my_node_num: u32,
     items: Vec<Item>,
     nodes: HashMap<u32, Vec<u8>>,
+    /// Nodes added from packets heard since the radio's node database was
+    /// last read: the radio has not said it keeps them. It may never have
+    /// taken them, or have dropped them when full.
+    unconfirmed: HashSet<u32>,
 }
 
 impl ConfigCache {
@@ -137,6 +358,80 @@ impl ConfigCache {
             Some(from_radio::PayloadVariant::NodeInfo(node)) => node.user,
             _ => None,
         }
+    }
+
+    /// The radio's metadata (firmware, hardware), if it sent it.
+    /// The configuration parts of the stream, decoded.
+    fn config(&self) -> impl Iterator<Item = from_radio::PayloadVariant> + '_ {
+        self.items.iter().filter_map(|item| match item {
+            Item::Other(frame) => {
+                pb::FromRadio::decode(frame.as_slice())
+                    .ok()?
+                    .payload_variant
+            }
+            Item::Node(_) => None,
+        })
+    }
+
+    fn lora(&self) -> Option<pb::config::LoRaConfig> {
+        self.config().find_map(|v| match v {
+            from_radio::PayloadVariant::Config(pb::Config {
+                payload_variant: Some(pb::config::PayloadVariant::Lora(lora)),
+            }) => Some(lora),
+            _ => None,
+        })
+    }
+
+    /// Its channels in use, named as the apps name them: one with no name
+    /// takes the modem preset's (`LongFast`).
+    #[cfg_attr(not(feature = "panel"), allow(dead_code))]
+    fn channels(&self) -> Vec<ChannelView> {
+        let lora = self.lora().unwrap_or_default();
+        let preset = if lora.use_preset {
+            camel(&preset_name(lora.modem_preset))
+        } else {
+            "Custom".to_owned()
+        };
+        self.config()
+            .filter_map(|v| match v {
+                from_radio::PayloadVariant::Channel(c) => Some(c),
+                _ => None,
+            })
+            .filter(|c| c.role != pb::channel::Role::Disabled as i32)
+            .map(|c| {
+                let settings = c.settings.unwrap_or_default();
+                ChannelView {
+                    index: c.index.max(0) as u32,
+                    name: if settings.name.is_empty() {
+                        preset.clone()
+                    } else {
+                        settings.name
+                    },
+                    primary: c.role == pb::channel::Role::Primary as i32,
+                    encryption: match settings.psk.as_slice() {
+                        [] | [0] => Encryption::None,
+                        [1] => Encryption::Default,
+                        [_] => Encryption::Simple,
+                        _ => Encryption::Key,
+                    },
+                    uplink: settings.uplink_enabled,
+                    downlink: settings.downlink_enabled,
+                }
+            })
+            .collect()
+    }
+
+    fn metadata(&self) -> Option<pb::DeviceMetadata> {
+        self.items.iter().find_map(|item| match item {
+            Item::Other(frame) => match pb::FromRadio::decode(frame.as_slice())
+                .ok()?
+                .payload_variant
+            {
+                Some(from_radio::PayloadVariant::Metadata(m)) => Some(m),
+                _ => None,
+            },
+            Item::Node(_) => None,
+        })
     }
 
     /// The stream for a client's want_config, ending with its nonce. Like
@@ -188,13 +483,13 @@ impl ConfigCache {
                 num: p.from,
                 ..Default::default()
             });
-        if p.rx_time != 0 && p.rx_time < node.last_heard {
+        if rx_time(p) != 0 && rx_time(p) < node.last_heard {
             return;
         }
 
         if p.from != self.my_node_num {
-            if p.rx_time != 0 {
-                node.last_heard = p.rx_time;
+            if rx_time(p) != 0 {
+                node.last_heard = rx_time(p);
             }
             node.snr = p.rx_snr;
             node.via_mqtt = p.via_mqtt;
@@ -234,6 +529,7 @@ impl ConfigCache {
         let num = node.num;
         let frame = encode_from_radio(from_radio::PayloadVariant::NodeInfo(node));
         if self.nodes.insert(num, frame).is_none() {
+            self.unconfirmed.insert(num);
             // New nodes go after the last known one, like in the radio.
             let at = self
                 .items
@@ -253,6 +549,11 @@ const HISTORY_PORTS: [pb::PortNum; 4] = [
     pb::PortNum::TelemetryApp,
     pb::PortNum::NodeStatusApp,
 ];
+
+/// When the radio got a packet, 0 if it does not say.
+fn rx_time(p: &pb::MeshPacket) -> u32 {
+    p.rx_time.unwrap_or(0)
+}
 
 /// Whether a packet is part of the history replay that follows a want_config.
 /// Firmware 2.8 builds it from its node database, not from stored packets:
@@ -283,7 +584,7 @@ fn is_firmware_replay(p: &pb::MeshPacket) -> bool {
     let id = p
         .from
         .wrapping_mul(K)
-        .wrapping_add(p.rx_time)
+        .wrapping_add(rx_time(p))
         .wrapping_mul(K)
         .wrapping_add(kind);
     p.id == id.max(1)
@@ -339,7 +640,7 @@ impl History {
             return true;
         };
         if let Some(entry) = self.entries.get(&key)
-            && (entry.id == p.id || (p.rx_time != 0 && p.rx_time < entry.rx_time))
+            && (entry.id == p.id || (rx_time(p) != 0 && rx_time(p) < entry.rx_time))
         {
             return false;
         }
@@ -348,7 +649,7 @@ impl History {
             key,
             HistoryEntry {
                 id: p.id,
-                rx_time: p.rx_time,
+                rx_time: rx_time(p),
                 seq: self.next_seq,
                 frame: frame.to_vec(),
             },
@@ -433,6 +734,16 @@ pub struct Core {
     resync_at: Option<(Instant, &'static str)>,
     /// When the current radio session got its configuration.
     up_since: Option<Instant>,
+    /// Times the radio was lost since the start.
+    losses: u32,
+    state: RadioState,
+    last_error: Option<String>,
+    next_attempt: Option<i64>,
+    query_tx: mpsc::UnboundedSender<Query>,
+    query_rx: mpsc::UnboundedReceiver<Query>,
+    events: broadcast::Sender<Event>,
+    /// What went through, for the panel; nothing without it.
+    traffic: Traffic,
 }
 
 impl Core {
@@ -441,6 +752,7 @@ impl Core {
 
         let (radio_up_tx, radio_up_rx) = watch::channel(false);
         let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (query_tx, query_rx) = mpsc::unbounded_channel();
         let bind_addrs = config
             .frontend_ports
             .iter()
@@ -473,16 +785,45 @@ impl Core {
             sync: None,
             resync_at: None,
             up_since: None,
+            losses: 0,
+            state: RadioState::Connecting,
+            last_error: None,
+            next_attempt: None,
+            query_tx,
+            query_rx,
+            events: broadcast::channel(EVENTS_BACKLOG).0,
+            traffic: Traffic::new(),
         })
+    }
+
+    /// Where to ask the core what it sees.
+    #[cfg_attr(not(feature = "panel"), allow(dead_code))]
+    pub fn queries(&self) -> mpsc::UnboundedSender<Query> {
+        self.query_tx.clone()
+    }
+
+    /// Where the core says what changed.
+    #[cfg_attr(not(feature = "panel"), allow(dead_code))]
+    pub fn events(&self) -> broadcast::Sender<Event> {
+        self.events.clone()
+    }
+
+    /// The database, for reading what it keeps.
+    #[cfg_attr(not(feature = "panel"), allow(dead_code))]
+    pub fn store(&self) -> Arc<Store> {
+        self.store.clone()
     }
 
     pub async fn run(&mut self) -> Result<()> {
         let mut backoff = Backoff::new(self.config.reconnect_max);
         loop {
+            self.set_state(RadioState::Connecting);
+            self.next_attempt = None;
             let io = match self.connect_radio().await {
                 Ok(io) => io,
                 Err(e) => {
                     let delay = backoff.next_delay();
+                    self.last_error = Some(format!("{e:#}"));
                     tracing::warn!(
                         radio = %self.config.backend,
                         // Alternate form: the whole cause chain, not just the
@@ -491,13 +832,15 @@ impl Core {
                         retry_in = format_args!("{}s", delay.as_secs()),
                         "radio connection failed"
                     );
-                    if self.wait(delay).await {
+                    if self.wait_to_retry(delay).await {
                         return Ok(());
                     }
                     continue;
                 }
             };
             tracing::info!(radio = %self.config.backend, "radio connected");
+            self.set_state(RadioState::Syncing);
+            self.last_error = None;
 
             let end = self.session(io).await;
             let up_for = self.up_since.take().map(|t| t.elapsed());
@@ -516,6 +859,8 @@ impl Core {
             match end {
                 SessionEnd::Shutdown => return Ok(()),
                 SessionEnd::RadioLost => {
+                    self.losses += 1;
+                    self.last_error = Some("radio lost".into());
                     if up_for.is_some_and(|d| d >= STABLE_SESSION) {
                         backoff.reset();
                     }
@@ -532,7 +877,7 @@ impl Core {
                         Some(_) => tracing::warn!(%retry_in, "radio lost, reconnecting"),
                         None => tracing::warn!(%retry_in, "radio did not come up, reconnecting"),
                     }
-                    if self.wait(delay).await {
+                    if self.wait_to_retry(delay).await {
                         return Ok(());
                     }
                 }
@@ -540,11 +885,30 @@ impl Core {
         }
     }
 
-    async fn connect_radio(&self) -> Result<RadioIo> {
-        match &self.config.backend {
-            Backend::Serial { path, baud } => backend::serial::connect(path, *baud).await,
-            Backend::Tcp { host, port } => backend::tcp::connect(host, *port).await,
+    /// Connect to the radio, answering the panel meanwhile: a TCP connect
+    /// to a host that does not answer takes minutes to fail.
+    async fn connect_radio(&mut self) -> Result<RadioIo> {
+        let backend = self.config.backend.clone();
+        let connect = async {
+            match &backend {
+                Backend::Serial { path, baud } => backend::serial::connect(path, *baud).await,
+                Backend::Tcp { host, port } => backend::tcp::connect(host, *port).await,
+            }
+        };
+        tokio::pin!(connect);
+        loop {
+            tokio::select! {
+                result = &mut connect => return result,
+                Some(query) = self.query_rx.recv() => self.answer(query, None),
+            }
         }
+    }
+
+    /// Wait before the next attempt to connect. Returns true on shutdown.
+    async fn wait_to_retry(&mut self, delay: Duration) -> bool {
+        self.set_state(RadioState::Waiting);
+        self.next_attempt = Some(chrono::Utc::now().timestamp() + delay.as_secs() as i64);
+        self.wait(delay).await
     }
 
     /// Sleep while still tracking client events. Returns true on shutdown.
@@ -561,8 +925,10 @@ impl Core {
                     // can arrive here.
                     if let ClientEvent::Disconnected { client_id } = event {
                         self.clients.remove(&client_id);
+                        self.emit(Event::Clients);
                     }
                 }
+                Some(query) = self.query_rx.recv() => self.answer(query, None),
             }
         }
     }
@@ -588,6 +954,7 @@ impl Core {
                 Some(event) = self.event_rx.recv() => {
                     self.handle_client_event(&io, event).await;
                 }
+                Some(query) = self.query_rx.recv() => self.answer(query, Some(&io)),
                 _ = sleep_until_some(wakeup) => {
                     self.pump_outbox(&io);
                     self.flush_echoes().await;
@@ -605,6 +972,7 @@ impl Core {
                         }
                         tracing::warn!("config resync timed out, keeping the previous one");
                         self.sync = None;
+                        self.emit(Event::Radio);
                     }
 
                     if now >= next_heartbeat {
@@ -652,6 +1020,7 @@ impl Core {
             cache: ConfigCache::default(),
         });
         send_to_radio(io, to_radio::PayloadVariant::WantConfigId(nonce));
+        self.emit(Event::Radio);
     }
 
     // --- Radio → clients ---
@@ -735,6 +1104,9 @@ impl Core {
             );
         }
         self.cache = Some(sync.cache);
+        self.set_state(RadioState::Up);
+        self.emit(Event::Radio);
+        self.emit(Event::Nodes);
         self.up_since.get_or_insert_with(Instant::now);
         self.radio_up_tx.send_replace(true);
     }
@@ -746,11 +1118,16 @@ impl Core {
         }
         if let Some(cache) = &mut self.cache {
             cache.update_from_packet(p);
+            self.emit(Event::Nodes);
         }
         // Clients got the live packet already; a new one gets the history.
         if is_firmware_replay(p) {
             tracing::trace!(id = p.id, "history replay with newer data, kept");
             return;
+        }
+        let my_node_num = self.cache.as_ref().map_or(0, |c| c.my_node_num);
+        if let Some(seq) = self.traffic.heard(p, my_node_num) {
+            self.emit(Event::Packet(seq));
         }
 
         let data = match &p.payload_variant {
@@ -805,6 +1182,7 @@ impl Core {
     async fn handle_queue_status(&mut self, io: &RadioIo, frame: &[u8], q: &pb::QueueStatus) {
         self.outbox
             .radio_queue_status(q.free, q.maxlen, Instant::now());
+        self.emit(Event::Radio);
         let Some(pending) = self.pending.get_mut(&q.mesh_packet_id) else {
             self.broadcast(None, frame);
             // Maybe the word that the radio's full TX queue freed up.
@@ -855,7 +1233,7 @@ impl Core {
             if p.from == 0 {
                 p.from = my_node_num;
             }
-            p.rx_time = chrono::Utc::now().timestamp() as u32;
+            p.rx_time = Some(chrono::Utc::now().timestamp() as u32);
             let text = match &p.payload_variant {
                 Some(mesh_packet::PayloadVariant::Decoded(data)) => {
                     String::from_utf8_lossy(&data.payload).into_owned()
@@ -895,6 +1273,7 @@ impl Core {
 
         match stored {
             Ok(id) => {
+                self.emit(Event::Message(id));
                 let mut ports: Vec<u16> = self
                     .clients
                     .values()
@@ -920,6 +1299,7 @@ impl Core {
             ClientEvent::Connected {
                 client_id,
                 local_port,
+                peer,
                 tx,
             } => {
                 self.clients.insert(
@@ -928,11 +1308,15 @@ impl Core {
                         tx,
                         port: local_port,
                         ready: false,
+                        peer,
+                        connected_at: chrono::Utc::now().timestamp(),
                     },
                 );
+                self.emit(Event::Clients);
             }
             ClientEvent::Disconnected { client_id } => {
                 self.clients.remove(&client_id);
+                self.emit(Event::Clients);
             }
             ClientEvent::Frame { client_id, payload } => {
                 self.handle_client_frame(io, client_id, payload).await;
@@ -960,6 +1344,7 @@ impl Core {
                 tracing::info!(client = %client_id, "client said goodbye");
                 // Dropping its sender closes the connection.
                 self.clients.remove(&client_id);
+                self.emit(Event::Clients);
             }
             _ => {
                 let _ = io.send_tx.send(payload);
@@ -994,6 +1379,7 @@ impl Core {
         }
         client.ready = true;
         let port = client.port;
+        self.emit(Event::Clients);
         self.replay_missed(client_id, port).await;
     }
 
@@ -1070,6 +1456,9 @@ impl Core {
         {
             tracing::warn!(id = p.id, "packet id reused by another client");
         }
+        if let Some(seq) = self.traffic.sent(&p, Origin::App { port }, my_node_num) {
+            self.emit(Event::Packet(seq));
+        }
 
         tracing::debug!(
             client = %client_id,
@@ -1085,6 +1474,7 @@ impl Core {
             payload,
             queued_at: Instant::now(),
         });
+        self.emit(Event::Radio);
         self.pump_outbox(io);
     }
 
@@ -1092,6 +1482,7 @@ impl Core {
     /// those that waited too long.
     fn pump_outbox(&mut self, io: &RadioIo) {
         let now = Instant::now();
+        let waiting = self.outbox.len();
         for packet in self.outbox.expired(now) {
             tracing::warn!(
                 id = format_args!("{:#010x}", packet.id),
@@ -1108,6 +1499,9 @@ impl Core {
                 "packet to radio"
             );
             let _ = io.send_tx.send(packet.payload);
+        }
+        if self.outbox.len() != waiting {
+            self.emit(Event::Radio);
         }
     }
 
@@ -1129,6 +1523,7 @@ impl Core {
     /// Answer a packet that never reached the radio the way the radio
     /// refuses one: a QueueStatus and a routing NAK to its sender.
     fn refuse(&mut self, packet: &Outgoing, error: pb::routing::Error) {
+        self.traffic.refused(packet.id, error.as_str_name());
         let Some(pending) = self.pending.remove(&packet.id) else {
             return;
         };
@@ -1154,6 +1549,250 @@ impl Core {
         match (self.outbox.next_wakeup(), echo) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
+        }
+    }
+
+    // --- Panel ---
+
+    fn set_state(&mut self, state: RadioState) {
+        if self.state != state {
+            self.state = state;
+            self.emit(Event::Radio);
+        }
+    }
+
+    /// Tell the panel, if one listens, what changed.
+    fn emit(&self, event: Event) {
+        let _ = self.events.send(event);
+    }
+
+    /// Answer a question of the panel, or do what it asks if there is a
+    /// radio session (`io`) to do it in. A panel that gave up waiting is no
+    /// concern of the core's.
+    fn answer(&mut self, query: Query, io: Option<&RadioIo>) {
+        match query {
+            Query::Command(command, reply) => {
+                let done = match io {
+                    Some(io) if self.state == RadioState::Up => self.command(io, command),
+                    _ => Err(CommandError::RadioDown),
+                };
+                match &done {
+                    Ok(()) => tracing::info!(?command, "panel command"),
+                    Err(e) => tracing::warn!(?command, error = ?e, "panel command refused"),
+                }
+                let _ = reply.send(done);
+            }
+            Query::Radio(reply) => {
+                let _ = reply.send(self.radio_view());
+            }
+            #[cfg(feature = "panel")]
+            Query::Packets(filter, reply) => {
+                let _ = reply.send(self.traffic.packets(&filter));
+            }
+            #[cfg(feature = "panel")]
+            Query::Packet(seq, reply) => {
+                let _ = reply.send(self.traffic.packet(seq));
+            }
+            #[cfg(feature = "panel")]
+            Query::Stats(reply) => {
+                let _ = reply.send(self.traffic.stats());
+            }
+            #[cfg(feature = "panel")]
+            Query::Health(reply) => {
+                let _ = reply.send(self.traffic.health_reports());
+            }
+            #[cfg(feature = "panel")]
+            Query::Config(reply) => {
+                let config = self
+                    .cache
+                    .as_ref()
+                    .map_or_else(RadioConfig::default, |cache| RadioConfig {
+                        owner: cache.owner(),
+                        items: cache.config().collect(),
+                    });
+                let _ = reply.send(config);
+            }
+            #[cfg(feature = "panel")]
+            Query::Node(num, reply) => {
+                let node = self
+                    .cache
+                    .as_ref()
+                    .and_then(|c| c.nodes.get(&num))
+                    .and_then(|frame| pb::FromRadio::decode(frame.as_slice()).ok())
+                    .and_then(|msg| match msg.payload_variant {
+                        Some(from_radio::PayloadVariant::NodeInfo(node)) => Some(node),
+                        _ => None,
+                    });
+                let _ = reply.send((node, self.traffic.node(num)));
+            }
+            Query::Connections(reply) => {
+                let mut connections: Vec<ConnectionView> = self
+                    .clients
+                    .iter()
+                    .map(|(id, c)| ConnectionView {
+                        id: id.get(),
+                        port: c.port,
+                        peer: c.peer,
+                        connected_at: c.connected_at,
+                        ready: c.ready,
+                    })
+                    .collect();
+                connections.sort_by_key(|c| c.id);
+                let _ = reply.send(connections);
+            }
+            Query::Nodes(reply) => {
+                let nodes = self.cache.as_ref().map_or_else(Vec::new, |cache| {
+                    cache
+                        .items
+                        .iter()
+                        .filter_map(|item| match item {
+                            Item::Node(num) => cache.nodes.get(num),
+                            Item::Other(_) => None,
+                        })
+                        .filter_map(|frame| pb::FromRadio::decode(frame.as_slice()).ok())
+                        .filter_map(|msg| match msg.payload_variant {
+                            Some(from_radio::PayloadVariant::NodeInfo(node)) => {
+                                let confirmed = !cache.unconfirmed.contains(&node.num);
+                                Some((node, confirmed))
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                });
+                let _ = reply.send(nodes);
+            }
+        }
+    }
+
+    fn command(&mut self, io: &RadioIo, command: Command) -> Result<(), CommandError> {
+        use pb::admin_message::PayloadVariant as A;
+        let my_node_num = self.cache.as_ref().map_or(0, |c| c.my_node_num);
+        match command {
+            Command::Resync => {
+                self.schedule_resync(Duration::ZERO, "asked by the panel");
+                return Ok(());
+            }
+            Command::SetTime => {
+                self.send_admin(io, A::SetTimeOnly(chrono::Utc::now().timestamp() as u32))
+            }
+            Command::Reboot => self.send_admin(io, A::RebootSeconds(REBOOT_DELAY_SECS)),
+            Command::RemoveNode(num) => {
+                if num == my_node_num {
+                    return Err(CommandError::OwnNode);
+                }
+                if !self
+                    .cache
+                    .as_ref()
+                    .is_some_and(|c| c.nodes.contains_key(&num))
+                {
+                    return Err(CommandError::UnknownNode);
+                }
+                self.send_admin(io, A::RemoveByNodenum(num));
+            }
+            Command::ResetNodeDb => self.send_admin(io, A::NodedbReset(true)),
+        }
+        Ok(())
+    }
+
+    /// Send an admin message of the panel's own to the local node, through
+    /// the outbox like any app's packet. Its answers go to nobody: no
+    /// connection is the panel's.
+    fn send_admin(&mut self, io: &RadioIo, admin: pb::admin_message::PayloadVariant) {
+        let my_node_num = self.cache.as_ref().map_or(0, |c| c.my_node_num);
+        let id = loop {
+            let id: u32 = rand::random();
+            if id != 0 && !self.pending.contains_key(&id) {
+                break id;
+            }
+        };
+        let payload = pb::AdminMessage {
+            payload_variant: Some(admin),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let local_admin = admin_changes_node(&payload);
+        let packet = pb::MeshPacket {
+            to: my_node_num,
+            id,
+            payload_variant: Some(mesh_packet::PayloadVariant::Decoded(pb::Data {
+                portnum: pb::PortNum::AdminApp as i32,
+                payload,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        self.pending.insert(
+            id,
+            Pending {
+                client_id: ClientId::PANEL,
+                port: 0,
+                sent_at: Instant::now(),
+                echo: None,
+                echo_at: None,
+                local_admin,
+            },
+        );
+        if let Some(seq) = self.traffic.sent(&packet, Origin::Panel, my_node_num) {
+            self.emit(Event::Packet(seq));
+        }
+        self.outbox.push(Outgoing {
+            id,
+            portnum: pb::PortNum::AdminApp as i32,
+            channel: 0,
+            payload: pb::ToRadio {
+                payload_variant: Some(to_radio::PayloadVariant::Packet(packet)),
+            }
+            .encode_to_vec(),
+            queued_at: Instant::now(),
+        });
+        self.emit(Event::Radio);
+        self.pump_outbox(io);
+    }
+
+    fn radio_view(&self) -> RadioView {
+        let up = self.state == RadioState::Up;
+        let now = chrono::Utc::now().timestamp();
+        let owner = self.cache.as_ref().and_then(ConfigCache::owner);
+        let metadata = self.cache.as_ref().and_then(ConfigCache::metadata);
+        let (queue_free, queue_max) = self.outbox.radio_queue();
+        RadioView {
+            backend: self.config.backend.to_string(),
+            state: self.state,
+            last_error: self.last_error.clone(),
+            next_attempt: self.next_attempt,
+            up_since: self
+                .up_since
+                .filter(|_| up)
+                .map(|t| now - t.elapsed().as_secs() as i64),
+            syncing: self.sync.is_some(),
+            losses: self.losses,
+            my_node_num: self.cache.as_ref().map(|c| c.my_node_num),
+            long_name: owner.as_ref().map(|u| u.long_name.clone()),
+            short_name: owner.as_ref().map(|u| u.short_name.clone()),
+            firmware: metadata.as_ref().map(|m| m.firmware_version.clone()),
+            hw_model: metadata
+                .as_ref()
+                .and_then(|m| pb::HardwareModel::try_from(m.hw_model).ok())
+                .map(|hw| hw.as_str_name().to_owned()),
+            nodes: self.cache.as_ref().map_or(0, |c| c.nodes.len()),
+            queue_free,
+            queue_max,
+            waiting: self.outbox.len(),
+            channels: self
+                .cache
+                .as_ref()
+                .map_or_else(Vec::new, ConfigCache::channels),
+            region: self
+                .cache
+                .as_ref()
+                .and_then(ConfigCache::lora)
+                .map(|l| region_name(l.region)),
+            preset: self
+                .cache
+                .as_ref()
+                .and_then(ConfigCache::lora)
+                .filter(|l| l.use_preset)
+                .map(|l| camel(&preset_name(l.modem_preset))),
         }
     }
 
@@ -1241,13 +1880,14 @@ fn nak_frame(
 ) -> Vec<u8> {
     let routing = pb::Routing {
         variant: Some(pb::routing::Variant::ErrorReason(error as i32)),
+        ..Default::default()
     };
     encode_from_radio(from_radio::PayloadVariant::Packet(pb::MeshPacket {
         from: my_node_num,
         to: my_node_num,
         channel,
         id: rand::random::<u32>().max(1),
-        rx_time: chrono::Utc::now().timestamp() as u32,
+        rx_time: Some(chrono::Utc::now().timestamp() as u32),
         priority: pb::mesh_packet::Priority::Ack as i32,
         payload_variant: Some(mesh_packet::PayloadVariant::Decoded(pb::Data {
             portnum: pb::PortNum::RoutingApp as i32,
@@ -1392,7 +2032,7 @@ mod tests {
         };
         cache.update_from_packet(&pb::MeshPacket {
             from: 2,
-            rx_time: 1000,
+            rx_time: Some(1000),
             hop_start: 3,
             hop_limit: 1,
             payload_variant: Some(mesh_packet::PayloadVariant::Decoded(pb::Data {
@@ -1404,7 +2044,7 @@ mod tests {
         });
         cache.update_from_packet(&pb::MeshPacket {
             from: 3,
-            rx_time: 2000,
+            rx_time: Some(2000),
             ..Default::default()
         });
 
@@ -1423,6 +2063,8 @@ mod tests {
         assert_eq!(nodes[1].last_heard, 1000);
         assert_eq!(nodes[1].hops_away, Some(2));
         assert_eq!(nodes[2].last_heard, 2000);
+        assert!(!cache.unconfirmed.contains(&2), "the radio has it");
+        assert!(cache.unconfirmed.contains(&3), "only heard");
     }
 
     #[test]
@@ -1465,12 +2107,12 @@ mod tests {
         let mut cache = cache();
         let fresh = pb::MeshPacket {
             from: 2,
-            rx_time: 5000,
+            rx_time: Some(5000),
             ..Default::default()
         };
         cache.update_from_packet(&fresh);
         cache.update_from_packet(&pb::MeshPacket {
-            rx_time: 100,
+            rx_time: Some(100),
             ..fresh
         });
         let node = cache
@@ -1494,7 +2136,7 @@ mod tests {
         pb::MeshPacket {
             from,
             id,
-            rx_time,
+            rx_time: Some(rx_time),
             payload_variant: Some(mesh_packet::PayloadVariant::Decoded(pb::Data {
                 portnum: pb::PortNum::TelemetryApp as i32,
                 payload: pb::Telemetry {
@@ -1570,7 +2212,7 @@ mod tests {
         let position = pb::MeshPacket {
             from: node,
             id: 0xdb88_8467,
-            rx_time,
+            rx_time: Some(rx_time),
             payload_variant: Some(mesh_packet::PayloadVariant::Decoded(pb::Data {
                 portnum: pb::PortNum::PositionApp as i32,
                 ..Default::default()

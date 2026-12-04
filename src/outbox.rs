@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use meshtastic::protobufs as pb;
+use crate::proto as pb;
 use tokio::time::{Duration, Instant};
 
 /// Extra spacing over the firmware's own limits: it timestamps a packet
@@ -65,6 +65,11 @@ impl Outbox {
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.queue.is_empty()
+    }
+
+    /// Packets waiting for the radio to take them.
+    pub fn len(&self) -> usize {
+        self.queue.len()
     }
 
     /// Record the radio's TX queue from one of its QueueStatus.

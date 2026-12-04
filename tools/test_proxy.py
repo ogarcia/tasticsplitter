@@ -7,6 +7,7 @@
 and test clients.
 
 Builds nothing: run `cargo build` first, it uses target/debug/tasticsplitter.
+Built with `--features panel`, the panel is tested too; skipped otherwise.
 The radio is `fake-meshtastic` from meshctl's fakes: `$FAKE_MESHTASTIC`, or
 the one on the PATH.
 """
@@ -22,7 +23,10 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import base64
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -35,6 +39,18 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BINARY = os.path.join(ROOT, "target", "debug", "tasticsplitter")
 FAKE = os.environ.get("FAKE_MESHTASTIC") or shutil.which("fake-meshtastic")
 TIMEOUT = 5.0
+# Set by main(): whether the binary was built with the panel.
+PANEL = False
+
+
+class Skip(Exception):
+    """A test that cannot run with this build."""
+
+
+def has_panel() -> bool:
+    """Whether the binary was built with the panel."""
+    help_text = subprocess.run([BINARY, "--help"], capture_output=True, text=True).stdout
+    return "--panel-listen" in help_text
 
 START1, START2 = 0x94, 0xC3
 BROADCAST = 0xFFFFFFFF
@@ -51,6 +67,8 @@ owner = "Fake Radio"
 owner_short = "FAKE"
 
 [fake]
+# The fake numbers its radio after one of its ships unless told.
+id = "!{MY_NODE:08x}"
 one_client = true
 firmware = "2.8.0.fake"
 
@@ -385,6 +403,8 @@ class Env:
         await self.radio.start()
         self.ports = [free_port(), free_port()]
         self.data_dir = tempfile.mkdtemp(prefix="tasticsplitter-test-")
+        self.panel_port = free_port() if PANEL else None
+        panel_args = ["--panel-listen", f"127.0.0.1:{self.panel_port}"] if PANEL else []
         self.proc = subprocess.Popen(
             [
                 BINARY,
@@ -394,6 +414,7 @@ class Env:
                 "--tcp-frontend-port", ",".join(map(str, self.ports)),
                 "--data-dir", self.data_dir,
                 "--log-level", "debug",
+                *panel_args,
             ],
             stdout=subprocess.DEVNULL,
             stderr=open(os.path.join(self.data_dir, "proxy.log"), "w"),
@@ -405,8 +426,9 @@ class Env:
         self.proc.terminate()
         self.proc.wait(timeout=5)
         await self.radio.stop()
-        self.radio.cleanup(keep=bool(exc[0]))
-        if exc[0]:
+        failed = exc[0] is not None and not issubclass(exc[0], Skip)
+        self.radio.cleanup(keep=failed)
+        if failed:
             log.error("proxy log: %s", os.path.join(self.data_dir, "proxy.log"))
         else:
             shutil.rmtree(self.data_dir, ignore_errors=True)
@@ -422,6 +444,51 @@ class Env:
                 await asyncio.sleep(0.1)
         raise TimeoutError(f"proxy not listening on {port}")
 
+    async def api(self, path: str):
+        """GET a path of the panel's API, as JSON."""
+        if self.panel_port is None:
+            raise Skip("built without the panel")
+        url = f"http://127.0.0.1:{self.panel_port}/api/v1{path}"
+
+        def get():
+            with urllib.request.urlopen(url, timeout=TIMEOUT) as response:
+                return json.load(response)
+
+        return await asyncio.to_thread(get)
+
+    async def api_do(self, method: str, path: str) -> int:
+        """Ask the panel's API to do something; its status code."""
+        if self.panel_port is None:
+            raise Skip("built without the panel")
+        url = f"http://127.0.0.1:{self.panel_port}/api/v1{path}"
+
+        def do():
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, method=method), timeout=TIMEOUT) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                return e.code
+
+        return await asyncio.to_thread(do)
+
+    def events(self) -> "asyncio.Queue[str]":
+        """The panel's event stream, as the names of its events."""
+        if self.panel_port is None:
+            raise Skip("built without the panel")
+        url = f"http://127.0.0.1:{self.panel_port}/api/v1/events"
+        loop = asyncio.get_running_loop()
+        names: asyncio.Queue[str] = asyncio.Queue()
+
+        def read():
+            with urllib.request.urlopen(url, timeout=30) as response:
+                for line in response:
+                    if line.startswith(b"event: "):
+                        name = line[7:].strip().decode()
+                        loop.call_soon_threadsafe(names.put_nowait, name)
+
+        threading.Thread(target=read, daemon=True).start()
+        return names
+
     async def client(self, which=0, handshake=True) -> Client:
         c = await Client.connect(self.ports[which])
         if handshake:
@@ -430,6 +497,100 @@ class Env:
 
 
 # --- Tests ---
+
+async def test_panel_sees_what_the_core_sees(env: Env):
+    a = await env.client()
+    radio = await env.api("/radio")
+    assert radio["state"] == "up", radio
+    assert radio["node"]["id"] == f"!{MY_NODE:08x}", radio
+    assert radio["node"]["long_name"] == "Fake Radio", radio
+    assert radio["node"]["firmware"] == "2.8.0.fake", radio
+
+    nodes = {n["num"]: n for n in await env.api("/nodes")}
+    assert set(nodes) == {MY_NODE, ALICE, BOB}, nodes
+    assert nodes[MY_NODE]["local"] and not nodes[ALICE]["local"], nodes
+    assert abs(nodes[ALICE]["position"]["latitude"] - 43.3311401) < 1e-6, nodes[ALICE]
+
+    clients = await env.api("/clients")
+    assert [c["port"] for c in clients] == sorted(env.ports), clients
+    by_port = {c["port"]: c for c in clients}
+    (conn,) = by_port[env.ports[0]]["connections"]
+    assert conn["ready"] and conn["peer"].startswith("127.0.0.1:"), conn
+    assert by_port[env.ports[1]]["connections"] == [], clients
+
+    events = env.events()
+    assert await asyncio.wait_for(events.get(), TIMEOUT) == "resync"
+    env.radio.inject_text("seen by the panel")
+    await a.expect(is_text("seen by the panel"))
+    seen = set()
+    while "message" not in seen:
+        seen.add(await asyncio.wait_for(events.get(), TIMEOUT))
+    # The text came from Alice by default: the node database moved too.
+    assert "nodes" in seen, seen
+    (message,) = await env.api("/messages?limit=1")
+    assert message["text"] == "seen by the panel", message
+    assert message["sent_by_port"] is None, message
+
+    # The packet log has it, decoded, and the counters count it.
+    log = await env.api(f"/packets?port=TEXT_MESSAGE&node=!{ALICE:08x}")
+    assert log and log[0]["summary"] == "“seen by the panel”", log
+    assert log[0]["origin"] == {"kind": "mesh"}, log[0]
+    assert "packet" in seen, seen
+    stats = await env.api("/stats")
+    assert stats["counts"]["heard"] >= 1, stats
+    assert any(p["port"] == "TEXT_MESSAGE" for p in stats["ports"]), stats
+
+    # The configuration, as the protobufs describe it, and a node opened.
+    config = await env.api("/radio/config")
+    ids = [s["id"] for s in config["sections"]]
+    assert "config.lora" in ids and "channel.0" in ids, ids
+    alice = await env.api(f"/nodes/!{ALICE:08x}")
+    assert alice["in_node_db"] and alice["traffic"]["packets"] >= 1, alice
+    assert any(p["summary"] == "“seen by the panel”" for p in alice["packets"]), alice
+
+    # What the splitter did: the app that connected is in its activity.
+    activity = await env.api("/activity")
+    assert any(e["message"] == "client connected" for e in activity), activity
+    assert activity[0]["seq"] > activity[-1]["seq"], activity
+    a.close()
+
+
+async def test_panel_commands_reach_the_radio_alone(env: Env):
+    a = await env.client()
+
+    def admin_sent() -> list[admin_pb2.AdminMessage]:
+        return [
+            admin_pb2.AdminMessage.FromString(base64.b64decode(p["decoded"].get("payload", "")))
+            for p in env.radio.received_packets()
+            if p.get("decoded", {}).get("portnum") == "ADMIN_APP"
+        ]
+
+    assert await env.api_do("DELETE", f"/nodes/!{MY_NODE:08x}") == 400
+    assert await env.api_do("DELETE", "/nodes/!00000099") == 404
+    assert await env.api_do("DELETE", f"/nodes/!{BOB:08x}") == 202
+    # The radio forgets him, and the node database read again says so.
+    for _ in range(50):
+        if BOB not in {n["num"] for n in await env.api("/nodes")}:
+            break
+        await asyncio.sleep(0.2)
+    else:
+        raise AssertionError("Bob still in the panel's nodes")
+    assert [m.remove_by_nodenum for m in admin_sent()] == [BOB], admin_sent()
+
+    assert await env.api_do("POST", "/radio/reboot") == 202
+    for _ in range(25):
+        if any(m.HasField("reboot_seconds") for m in admin_sent()):
+            break
+        await asyncio.sleep(0.2)
+    assert [m.reboot_seconds for m in admin_sent() if m.HasField("reboot_seconds")] == [2]
+
+    # What the radio answered the panel reached no app.
+    await a.nothing(
+        lambda m: m.WhichOneof("payload_variant") == "packet"
+        and m.packet.decoded.portnum in (portnums_pb2.ROUTING_APP, portnums_pb2.ADMIN_APP)
+    )
+    a.close()
+
 
 async def test_config_served_from_cache(env: Env):
     a = await env.client(handshake=False)
@@ -832,6 +993,8 @@ async def test_full_tx_queue_holds(env: Env):
 
 
 TESTS = [
+    test_panel_sees_what_the_core_sees,
+    test_panel_commands_reach_the_radio_alone,
     test_config_served_from_cache,
     test_special_nonces,
     test_incoming_text_fans_out,
@@ -862,22 +1025,31 @@ async def main() -> int:
     if not os.path.exists(BINARY):
         log.error("%s not found, run `cargo build` first", BINARY)
         return 1
+    global PANEL
+    PANEL = has_panel()
     if not FAKE or not os.path.exists(FAKE):
         log.error(
             "fake-meshtastic not found: set FAKE_MESHTASTIC or put it on the PATH "
             "(meshctl's release archive meshctl-fakes-*, or `cargo build -p meshctl-fakes` there)"
         )
         return 1
-    failed = []
+    failed, skipped = [], []
     for test in TESTS:
         try:
             async with Env() as env:
                 await test(env)
             log.info("PASS %s", test.__name__)
+        except Skip as e:
+            log.info("SKIP %s: %s", test.__name__, e)
+            skipped.append(test.__name__)
         except Exception as e:
             log.error("FAIL %s: %r", test.__name__, e)
             failed.append(test.__name__)
-    log.info("%d/%d passed", len(TESTS) - len(failed), len(TESTS))
+    ran = len(TESTS) - len(skipped)
+    log.info(
+        "%d/%d passed%s", ran - len(failed), ran,
+        f", {len(skipped)} skipped" if skipped else "",
+    )
     return 1 if failed else 0
 
 

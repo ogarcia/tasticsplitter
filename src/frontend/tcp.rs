@@ -9,6 +9,7 @@ use tokio::time::Duration;
 
 use crate::protocol::frame::{self, FrameParser};
 
+// From 1: 0 is the panel's.
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 
 const BIND_RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -17,8 +18,20 @@ const BIND_RETRY_DELAY: Duration = Duration::from_secs(1);
 pub struct ClientId(u64);
 
 impl ClientId {
+    /// The panel, for what it sends the radio: no connection has it, so
+    /// the answers go to nobody.
+    pub const PANEL: ClientId = ClientId(0);
+
     fn new() -> Self {
         Self(NEXT_CLIENT_ID.fetch_add(1, Ordering::SeqCst))
+    }
+}
+
+impl ClientId {
+    /// Its number, as the logs and the panel show it.
+    #[cfg_attr(not(feature = "panel"), allow(dead_code))]
+    pub fn get(self) -> u64 {
+        self.0
     }
 }
 
@@ -37,6 +50,8 @@ pub enum ClientEvent {
     Connected {
         client_id: ClientId,
         local_port: u16,
+        /// Where it connects from, for the panel.
+        peer: SocketAddr,
         tx: mpsc::UnboundedSender<Vec<u8>>,
     },
     /// A ToRadio payload from the client.
@@ -167,6 +182,7 @@ async fn handle_client(
         .send(ClientEvent::Connected {
             client_id,
             local_port,
+            peer: addr,
             tx,
         })
         .is_err()

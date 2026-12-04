@@ -1,11 +1,19 @@
+#[cfg(feature = "panel")]
+mod activity;
 mod backend;
 mod cli;
 mod core;
 mod frontend;
 mod logging;
 mod outbox;
+#[cfg(feature = "panel")]
+mod panel;
+mod proto;
 mod protocol;
 mod store;
+#[cfg(feature = "panel")]
+mod summary;
+mod traffic;
 
 use clap::Parser;
 use tokio::signal;
@@ -34,6 +42,7 @@ async fn wait_for_shutdown() {
 async fn main() -> anyhow::Result<()> {
     let cli = cli::Cli::parse();
     logging::init(&cli.log_level, cli.json);
+    tracing::info!(version = %cli::version_said(), "tasticsplitter starting");
 
     std::fs::create_dir_all(&cli.data_dir)?;
 
@@ -44,7 +53,27 @@ async fn main() -> anyhow::Result<()> {
         let _ = shutdown_tx.send(true);
     });
 
+    #[cfg(feature = "panel")]
+    let panel = cli.panel_config();
     let config = cli.into_config()?;
-    let mut core = core::Core::new(config, shutdown_rx).await?;
+    #[cfg(feature = "panel")]
+    let ports = config.frontend_ports.clone();
+    let mut core = core::Core::new(config, shutdown_rx.clone()).await?;
+
+    #[cfg(feature = "panel")]
+    if let Some(panel) = panel {
+        panel::start(
+            panel,
+            core.queries(),
+            core.events(),
+            core.store(),
+            ports,
+            shutdown_rx,
+        )
+        .await?;
+    }
+    #[cfg(not(feature = "panel"))]
+    drop(shutdown_rx);
+
     core.run().await
 }
