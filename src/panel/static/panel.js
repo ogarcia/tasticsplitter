@@ -145,6 +145,10 @@ function nodeLabel(num) {
 
 const TABS = ["status", "radio", "nodes", "traffic", "chat", "splitter"];
 let current = "status";
+// Whether the conversation open is read at its end, so that it opens there
+// and follows what comes. Only scrolling it while it is shown changes it: a
+// hidden pane has no height to measure, nor to scroll to the end of.
+let chatAtEnd = true;
 
 // The keys each section answers to, said at the foot of the page.
 const KEYS = {
@@ -163,6 +167,7 @@ function show(tab) {
     button.setAttribute("aria-selected", String(button.dataset.tab === tab));
   }
   for (const section of document.querySelectorAll("main > section")) section.hidden = section.id !== tab;
+  if (tab === "chat" && chatAtEnd) $("chat-lines").scrollTop = $("chat-lines").scrollHeight;
   if (location.hash !== `#${tab}`) history.replaceState(null, "", `#${tab}`);
   $("keys").replaceChildren(el("div", { className: "keys" }, ...KEYS[tab].map(([key, what]) => el("span", {}, el("kbd", {}, key), ` ${what}`))),
     el("button", { type: "button", className: "version", title: "About", onclick: () => openSettings("about") }, VERSION));
@@ -1375,11 +1380,15 @@ function drawChat(chat) {
         m.sent_by_port != null ? el("span", { className: "q" }, `  · sent by the app on ${m.sent_by_port}`) : "")));
   }
   const pane = $("chat-lines");
-  const atBottom = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 40;
+  if (pane.dataset.chat !== chat.id) chatAtEnd = true;
   pane.replaceChildren(...lines);
-  if (atBottom || pane.dataset.chat !== chat.id) pane.scrollTop = pane.scrollHeight;
+  if (chatAtEnd) pane.scrollTop = pane.scrollHeight;
   pane.dataset.chat = chat.id;
 }
+$("chat-lines").addEventListener("scroll", () => {
+  const pane = $("chat-lines");
+  if (pane.clientHeight) chatAtEnd = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 40;
+});
 
 // --- Traffic: the packet log ---
 
