@@ -135,6 +135,10 @@ function avatar(num, short, long) {
 }
 
 const hexId = (num) => `!${(num >>> 0).toString(16).padStart(8, "0")}`;
+// Text off the mesh may carry control characters a browser paints as
+// nothing. The bell (alert) shows as one; the rest as their pictures.
+const shown = (text) => text.replace(/[\x00-\x08\x0b-\x1f\x7f]/g,
+  (c) => (c === "\x07" ? "🔔" : c === "\x7f" ? "\u2421" : String.fromCharCode(0x2400 + c.charCodeAt(0))));
 
 function nodeLabel(num) {
   const node = nodes.get(num);
@@ -1306,7 +1310,7 @@ function drawChats() {
         chat.kind === "direct" ? avatar(chat.node, nodes.get(chat.node)?.short_name, nodes.get(chat.node)?.long_name)
           : el("span", { className: "n" }, String(chat.channel)),
         el("b", {}, chatTitle(chat)), last ? el("small", {}, ago(last.received_at)) : ""),
-      el("span", { className: "last" }, last ? `${speaker(last)}: ${last.emoji ? `reacted ${last.text}` : last.text}` : "nothing kept yet"));
+      el("span", { className: "last" }, last ? `${speaker(last)}: ${last.emoji ? `reacted ${last.text}` : shown(last.text)}` : "nothing kept yet"));
     item.addEventListener("click", () => openChatId(chat.id));
     return item;
   }) : [el("p", { className: "empty" }, list.length ? "none by that name" : "nothing kept")]));
@@ -1360,11 +1364,11 @@ function drawChat(chat) {
   // A reaction is said in words: what to, by whom, of the messages kept.
   const byPacket = new Map(chat.messages.map((m) => [m.packet_id, m]));
   const said = (m) => {
-    if (!m.emoji) return m.text;
+    if (!m.emoji) return shown(m.text);
     const to = byPacket.get(m.reply_to);
     if (!to) return el("span", { className: "reacts" }, `reacts ${m.text} to a message no longer kept`);
     const whose = to.sent_by_port != null ? `app ${to.sent_by_port}'s` : `${nodes.get(to.from)?.long_name || hexId(to.from)}'s`;
-    const quote = to.text.length > 60 ? `${to.text.slice(0, 60)}…` : to.text;
+    const quote = shown(to.text.length > 60 ? `${to.text.slice(0, 60)}…` : to.text);
     return el("span", { className: "reacts" }, `reacts ${m.text} to ${whose} “${quote}”`);
   };
   for (const m of [...chat.messages].reverse()) {
@@ -1508,7 +1512,7 @@ async function showPacket(seq) {
   const origin = d.origin.kind === "app" ? `app ${d.origin.port}` : d.origin.kind === "mesh" ? "heard from the mesh" : ORIGINS[d.origin.kind];
   const outcome = d.outcome ? el("span", { className: d.outcome === "ACK" ? "ok" : "bad" }, d.outcome) : null;
   const parts = [
-    d.text != null ? el("blockquote", { className: "said-text" }, d.text) : el("p", { className: "said-summary" }, d.summary),
+    d.text != null ? el("blockquote", { className: "said-text" }, shown(d.text)) : el("p", { className: "said-summary" }, d.summary),
     el("dl", { className: "kv packet-kv" }, ...kv([
       ["when", `${new Date(d.at).toLocaleString()} · ${ago(Math.floor(d.at / 1000))}`],
       ["from", [name(d.from), el("span", { className: "dim" }, ` ${hexId(d.from)}`)]],
