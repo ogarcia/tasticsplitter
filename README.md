@@ -34,6 +34,11 @@ client the same view of the radio — it acts as a **faithful mirror**.
 Sibling of [Core Splitter](https://github.com/ogarcia/coresplitter), which
 does the same for MeshCore.
 
+![The web panel's status view](assets/screenshots/status-dark.png)
+
+<p align="center"><i>The optional <a href="#panel">web panel</a> ·
+<a href="assets/screenshots/README.md">more screenshots</a></i></p>
+
 ## How it works
 
 ```
