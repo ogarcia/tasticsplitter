@@ -774,11 +774,24 @@ dialog tr[data-seq] { cursor: auto; }
 .zoom { cursor: zoom-in; }
 .zoom:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
 dialog#chart-dialog { width: min(1000px, calc(100vw - 32px)); }
-.chart-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 20px; margin-bottom: 14px; }
+/* The legend on the left, the spans on the right; on a phone the spans
+   take the whole width, above. */
+.chart-tools { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 20px; margin-bottom: 14px; }
+.chart-tools .ranges { margin-left: auto; }
+@media (max-width: 600px) { .chart-tools .ranges { width: 100%; order: -1; } }
 #chart-plot { min-height: 120px; }
-.chart-table { margin-top: 14px; }
-.chart-table summary { cursor: pointer; color: var(--muted); }
-.chart-table table { margin-top: 8px; }
+/* Under it: the table shown or not, copying, the CSV. */
+.chart-foot { display: flex; align-items: center; gap: 8px; margin-top: 10px; border-top: 1px solid var(--line2); padding-top: 6px; }
+.table-toggle { display: inline-flex; align-items: center; min-height: 0; padding: 4px 0; border: 0; background: none; color: var(--dim); }
+.table-toggle:hover { color: var(--text); }
+.table-toggle::before { content: "▸"; margin-right: 8px; color: var(--muted); }
+.table-toggle[aria-expanded="true"]::before { content: "▾"; }
+.chart-actions { display: flex; gap: 4px; margin-left: auto; }
+.chart-actions .icon-button svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.chart-actions .icon-button { border: 0; background: none; }
+.chart-actions .icon-button:hover { color: var(--accent); }
+.chart-actions .icon-button.done { color: var(--accent); }
+.chart-table { margin-top: 8px; }
 /* As many as there are spans kept; the thumb under the one chosen. */
 .pill.ranges { grid-template-columns: repeat(var(--n, 1), 1fr); }
 .pill.ranges .thumb { width: calc((100% - 6px) / var(--n, 1)); transform: translateX(calc(var(--at, 0) * 100%)); }

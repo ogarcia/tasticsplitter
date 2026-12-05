@@ -913,7 +913,12 @@ const CHARTS = {
   battery: { title: "battery", unit: " %", digits: 0, max: 100, low: true },
   util: { title: "channel use", unit: " %", digits: 1 },
 };
-const opened = { kind: null, range: "24h", first: null };
+const opened = { kind: null, range: "24h", first: null, rows: [] };
+// A step's start as a spreadsheet takes it, in local time.
+const stamp = (t) => {
+  const d = new Date(t * 1000), two = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}`;
+};
 
 // The spans there is something kept for: a day always, and each longer
 // one once the kept hours go back past the one before it.
@@ -970,12 +975,14 @@ async function drawChart() {
   const have = new Set(steps.map((s) => s.start));
   const off = starts.filter((t) => got.first != null && t + step > got.first && !have.has(t)).length;
   const missing = off > 0 ? ` · ${off} ${step === HOUR ? "hour" : "step"}${off === 1 ? "" : "s"} with the splitter not running` : "";
-  let note, head, cells;
+  let note, head, cells, raw, rawHead;
   if (kind === "traffic") {
     const heard = steps.reduce((n, s) => n + s.heard, 0), sent = steps.reduce((n, s) => n + s.sent, 0);
     note = `${heard.toLocaleString()} heard · ${sent.toLocaleString()} sent`;
     head = ["when", "heard", "sent"];
     cells = (s) => [when(s.start), s.heard.toLocaleString(), s.sent.toLocaleString()];
+    rawHead = ["start", "heard", "sent"];
+    raw = (s) => [s.heard, s.sent];
   } else {
     const said = steps.filter((s) => s[kind] != null);
     const n = said.reduce((a, s) => a + s[`${kind}_reports`], 0);
@@ -985,9 +992,12 @@ async function drawChart() {
     note = avg == null ? "no report in this span" : `average ${avg.toFixed(spec.digits)}${spec.unit} · ${edge}${spec.unit} · ${n} reports`;
     head = ["when", "average", "reports"];
     cells = (s) => [when(s.start), s[kind] == null ? "—" : `${s[kind].toFixed(spec.digits)}${spec.unit}`, String(s[`${kind}_reports`])];
+    rawHead = ["start", `${kind}${spec.unit.trim() ? ` ${spec.unit.trim()}` : ""}`, "reports"];
+    raw = (s) => [s[kind] == null ? "" : s[kind].toFixed(2), s[`${kind}_reports`]];
   }
   const each = step === HOUR ? "an hour" : step < DAY ? `${step / HOUR} hours` : step === DAY ? "a day" : `${step / DAY} days`;
   $("chart-note").textContent = `${note} · a bar is ${each}${missing}`;
+  opened.rows = [rawHead, ...steps.map((s) => [stamp(s.start), ...raw(s)])];
   $("chart-table").replaceChildren(el("table", {},
     el("thead", {}, el("tr", {}, ...head.map((h, i) => el("th", { className: i ? "n" : "" }, h)))),
     el("tbody", {}, ...steps.slice().reverse().map((s) =>
@@ -1016,6 +1026,29 @@ function drawRanges(ranges) {
 }
 
 $("chart-close").addEventListener("click", () => $("chart-dialog").close());
+$("chart-table-toggle").addEventListener("click", () => {
+  const open = $("chart-table").hidden;
+  $("chart-table").hidden = !open;
+  $("chart-table-toggle").setAttribute("aria-expanded", String(open));
+});
+// What is shown, tab separated, oldest first: pasted, a spreadsheet makes
+// columns of it. Away from https or localhost the browser keeps the
+// clipboard: the table is shown and selected instead, to copy by hand.
+$("chart-copy").addEventListener("click", async () => {
+  const button = $("chart-copy");
+  const tsv = opened.rows.map((r) => r.join("\t")).join("\n");
+  let done = "copied";
+  try {
+    await navigator.clipboard.writeText(`${tsv}\n`);
+  } catch {
+    if ($("chart-table").hidden) $("chart-table-toggle").click();
+    getSelection().selectAllChildren($("chart-table"));
+    done = "selected: copy it with ctrl+c";
+  }
+  button.classList.add("done");
+  button.title = done;
+  setTimeout(() => (button.classList.remove("done"), (button.title = "Copy what is shown, to paste in a spreadsheet")), 2000);
+});
 $("chart-dialog").addEventListener("click", (e) => e.target === $("chart-dialog") && $("chart-dialog").close());
 $("chart-dialog").addEventListener("close", () => (opened.kind = null));
 for (const box of document.querySelectorAll("[data-chart]")) {

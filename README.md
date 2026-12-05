@@ -242,7 +242,9 @@ kept in the database too, an hour a row, written every few minutes and
 as the splitter stops, for as long as `--stats-retention-days` says (180
 by default). After a restart they go on from where they were, and a click
 on one opens it over longer spans: a day, a week, 30 days, and 3 months, a
-year or all of it once that much is kept. Hours the splitter was not
+year or all of it once that much is kept; what it shows copies as
+columns for a spreadsheet, and every hour kept downloads as CSV
+(`/api/v1/stats/history.csv`). Hours the splitter was not
 running in are left empty, not counted as quiet. A year of them takes
 under a megabyte.
 

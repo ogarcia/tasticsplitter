@@ -615,6 +615,23 @@ mod tests {
         assert_eq!(steps.last().unwrap()["heard"], 2);
         assert_eq!(steps.last().unwrap()["sent"], 1);
         assert_eq!(history["first"], steps[0]["start"]);
+        let (status, headers, body) = ask(app(None).await, get("/api/v1/stats/history.csv")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            headers[header::CONTENT_DISPOSITION]
+                .to_str()
+                .unwrap()
+                .contains(".csv")
+        );
+        let csv = String::from_utf8(body).unwrap();
+        let mut lines = csv.lines();
+        assert!(
+            lines
+                .next()
+                .unwrap()
+                .starts_with("start,heard,sent,battery")
+        );
+        assert!(lines.next().unwrap().ends_with("Z,2,1,,0,,0,,0"));
         for bad in ["step=600", "step=5400", "offset=90000", "since=0"] {
             let (status, _, _) = ask(
                 app(None).await,

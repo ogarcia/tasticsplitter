@@ -56,6 +56,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(packet))
         .routes(routes!(stats))
         .routes(routes!(history))
+        .routes(routes!(history_csv))
         .routes(routes!(health))
         .routes(routes!(config))
         .routes(routes!(contact))
@@ -975,6 +976,58 @@ async fn history(
         step,
         steps,
     }))
+}
+
+/// Every hour kept, as CSV: when it starts (UTC), packets heard and
+/// sent, and the averages of battery, channel use and own airtime with
+/// how many reports went into them (empty with none).
+#[utoipa::path(get, path = "/stats/history.csv", tag = "traffic",
+    responses((status = 200, content_type = "text/csv", body = String,
+        description = "One row an hour, oldest first"),
+        (status = 500, body = ApiError), (status = 503, body = ApiError)))]
+async fn history_csv(State(state): State<AppState>) -> Result<Response, ApiError> {
+    use std::fmt::Write as _;
+    let live = ask(&state, core::Query::Hours).await?;
+    state.store.save_hours(&live).await?;
+    let mean = |sum: f64, n: i64| {
+        if n > 0 {
+            format!("{:.2}", sum / n as f64)
+        } else {
+            String::new()
+        }
+    };
+    let mut csv = String::from(
+        "start,heard,sent,battery,battery_reports,util,util_reports,air_tx,air_tx_reports\r\n",
+    );
+    for h in state.store.hours(0, 3600, 0).await? {
+        let start = chrono::DateTime::from_timestamp(h.start, 0)
+            .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+            .unwrap_or_default();
+        let _ = write!(
+            csv,
+            "{start},{},{},{},{},{},{},{},{}\r\n",
+            h.heard,
+            h.sent,
+            mean(h.battery_sum, h.battery_n),
+            h.battery_n,
+            mean(h.util_sum, h.util_n),
+            h.util_n,
+            mean(h.air_sum, h.air_n),
+            h.air_n,
+        );
+    }
+    let name = chrono::Local::now().format("tasticsplitter-hours-%Y%m%d.csv");
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_owned()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}\""),
+            ),
+        ],
+        csv,
+    )
+        .into_response())
 }
 
 /// The radio's reports on itself since the splitter started (local stats
