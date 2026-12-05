@@ -1912,17 +1912,32 @@ addEventListener("resize", () => {
   }, 200);
 });
 
-$("packets-more").addEventListener("click", async () => {
+// The older ones come as the end of the log comes into sight, a page at a
+// time, while there are more.
+let readingOlder = false;
+async function loadOlder() {
   const oldest = packets[packets.length - 1]?.seq;
-  if (!oldest) return;
-  const q = filterQuery();
-  q.set("limit", "100");
-  q.set("before", oldest);
-  const page = await api(`/packets?${q}`);
-  packets.push(...page);
-  $("packets-more").hidden = page.length < 100;
-  drawPackets();
-});
+  if (!oldest || readingOlder || $("packets-more").hidden) return;
+  readingOlder = true;
+  try {
+    const q = filterQuery();
+    q.set("limit", "100");
+    q.set("before", oldest);
+    const page = await api(`/packets?${q}`);
+    packets.push(...page);
+    $("packets-more").hidden = page.length < 100;
+    drawPackets();
+  } catch (e) {
+    console.warn(e);
+  } finally {
+    readingOlder = false;
+  }
+  // Still in sight, with a page too short to push it away: one more.
+  older.unobserve($("packets-more"));
+  older.observe($("packets-more"));
+}
+const older = new IntersectionObserver((seen) => seen.some((s) => s.isIntersecting) && loadOlder(), { rootMargin: "0px 0px 300px 0px" });
+older.observe($("packets-more"));
 
 // --- Activity: what the splitter logged ---
 

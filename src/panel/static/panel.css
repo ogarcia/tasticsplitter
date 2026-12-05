@@ -614,7 +614,8 @@ main h2 .note { text-transform: none; letter-spacing: 0; color: var(--faint); }
 #traffic table.packets tbody tr.chosen td { background: var(--accent-soft); }
 @media (hover: hover) { #traffic table.packets tbody tr:not(.chosen):hover td { background: var(--soft); } }
 #traffic .log-row { cursor: pointer; }
-#packets-more { margin: 12px 0 0; }
+/* Where the older packets come in, as it comes into sight. */
+#packets-more { margin: 12px 0 0; text-align: center; }
 @media (max-width: 999px) {
   #traffic .numbers:not(.open) .more { display: none; }
   /* A line of text: on a touch screen its height to tap reaches into the
