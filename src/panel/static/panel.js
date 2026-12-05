@@ -2200,6 +2200,17 @@ async function loadPreview() {
 const kv = (rows) => rows.filter(Boolean).flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, v)]);
 const line = (...cells) => el("div", { className: "line-row" }, ...cells);
 
+// The first lines of a long list, and one more that says how many are left
+// out and on which page they all are.
+function fewOf(lines, most, page, n = "n") {
+  if (lines.length <= most) return lines;
+  const shown = lines.slice(0, most - 1);
+  shown.push(el("a", { className: "line-row more-lines", href: `#${page}`, onclick: (e) => (e.preventDefault(), show(page)) },
+    el("span", { className: `faint ${n}` }, "…"), el("span", { className: "name" }, `${lines.length - shown.length} more`),
+    el("span", { className: "dim" }, `on the ${page} page`)));
+  return shown;
+}
+
 function drawStatus() {
   if (current !== "status") return;
   const node = radio?.node;
@@ -2253,14 +2264,15 @@ function drawStatus() {
     $("st-rate").textContent = thisHour ? `● ${thisHour.heard + thisHour.sent} this hour` : "";
   }
 
-  $("st-apps").replaceChildren(...(apps.length ? apps.map((app) => {
+  const appLines = apps.flatMap((app) => {
     if (app.connections.length) {
       return app.connections.map((conn) => line(el("span", { className: "ok n4" }, String(app.port)),
         el("span", { className: "grow" }, conn.peer, el("span", { className: "dim" }, ` · ${since(conn.connected_at)}${conn.ready ? "" : " · handshaking"}`))));
     }
     return line(el("span", { className: "faint n4" }, String(app.port)),
       el("span", { className: "grow dim" }, "nobody", app.missed ? el("span", { className: "warn" }, ` · ${app.missed} waiting`) : ""));
-  }).flat() : [el("p", { className: "faint" }, "…")]));
+  });
+  $("st-apps").replaceChildren(...(appLines.length ? fewOf(appLines, 5, "splitter", "n4") : [el("p", { className: "faint" }, "…")]));
 
   const others = nodeList.filter((n) => !n.local);
   const hourAgo = now() - 3600;
