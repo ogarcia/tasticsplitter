@@ -378,6 +378,7 @@ Each test gets a fresh fake radio and proxy on ephemeral ports.
 | `own_messages_not_replayed` | A client never gets its own messages back |
 | `new_node_reaches_cache` | A node first heard after startup is in the next client's node database |
 | `local_admin_triggers_resync` | After `set_owner` the cached config is read again |
+| `settings_change_reboot_expected` | The radio rebooting a few seconds after a settings change, as the firmware does, is taken for a reboot (not for another client on the node) and the proxy comes back with the new settings |
 | `admin_response_to_requester_only` | An admin response only reaches the client that asked |
 | `radio_loss_closes_clients` | Losing the radio closes clients and the frontend; it comes back with the radio |
 | `history_after_handshake` | The packet history follows a full `want_config`, oldest first, and not the split ones |

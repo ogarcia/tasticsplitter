@@ -38,6 +38,10 @@ const PENDING_TTL: Duration = Duration::from_secs(600);
 /// Admin commands to the local node are applied after the radio queues
 /// them; give it a moment before reading the config back.
 const ADMIN_RESYNC_DELAY: Duration = Duration::from_secs(3);
+/// The firmware reboots on its own a few seconds after most settings
+/// changes (AdminModule), and when told to: a radio lost this soon after
+/// either is rebooting, not taken by another client.
+const REBOOT_WINDOW: Duration = Duration::from_secs(30);
 /// A text the radio queued is echoed to the other clients this long after,
 /// unless a NAK refuses it meanwhile: the firmware's rate limit answers
 /// with a QueueStatus that says queued and a RATE_LIMIT_EXCEEDED NAK right
@@ -739,6 +743,8 @@ pub struct Core {
     sync: Option<Sync>,
     /// Pending re-read of the radio's config, and why.
     resync_at: Option<(Instant, &'static str)>,
+    /// When the radio was last given something it reboots after, and what.
+    reboot_expected: Option<(Instant, &'static str)>,
     /// When the current radio session got its configuration.
     up_since: Option<Instant>,
     /// Times the radio was lost since the start.
@@ -808,6 +814,7 @@ impl Core {
             history: History::default(),
             sync: None,
             resync_at: None,
+            reboot_expected: None,
             up_since: None,
             losses: 0,
             state: RadioState::Connecting,
@@ -877,6 +884,11 @@ impl Core {
 
             let end = self.session(io).await;
             let up_for = self.up_since.take().map(|t| t.elapsed());
+            let rebooting = self
+                .reboot_expected
+                .take()
+                .filter(|(at, _)| at.elapsed() < REBOOT_WINDOW)
+                .map(|(_, why)| why);
 
             // The frontend closes every client when the radio goes down;
             // forget what was in flight with this radio.
@@ -894,12 +906,16 @@ impl Core {
                 SessionEnd::RadioLost => {
                     self.losses += 1;
                     self.last_error = Some("radio lost".into());
-                    if up_for.is_some_and(|d| d >= STABLE_SESSION) {
+                    if rebooting.is_some() || up_for.is_some_and(|d| d >= STABLE_SESSION) {
                         backoff.reset();
                     }
                     let delay = backoff.next_delay();
                     let retry_in = format_args!("{}s", delay.as_secs());
                     match up_for {
+                        _ if let Some(why) = rebooting => tracing::info!(
+                            %retry_in,
+                            "radio rebooting after {why}, reconnecting"
+                        ),
                         Some(d) if d < STABLE_SESSION => tracing::warn!(
                             %retry_in,
                             up_secs = d.as_secs(),
@@ -1188,6 +1204,7 @@ impl Core {
             }
             if local_admin {
                 self.schedule_resync(ADMIN_RESYNC_DELAY, "admin change");
+                self.reboot_expected = Some((Instant::now(), "a settings change"));
             }
             tracing::debug!(
                 client = %client_id,
@@ -1243,6 +1260,7 @@ impl Core {
         }
         if local_admin {
             self.schedule_resync(ADMIN_RESYNC_DELAY, "admin change");
+            self.reboot_expected = Some((Instant::now(), "a settings change"));
         }
         self.pump_outbox(io);
     }
@@ -1712,7 +1730,10 @@ impl Core {
             Command::SetTime => {
                 self.send_admin(io, A::SetTimeOnly(chrono::Utc::now().timestamp() as u32))
             }
-            Command::Reboot => self.send_admin(io, A::RebootSeconds(REBOOT_DELAY_SECS)),
+            Command::Reboot => {
+                self.reboot_expected = Some((Instant::now(), "being told to"));
+                self.send_admin(io, A::RebootSeconds(REBOOT_DELAY_SECS))
+            }
             Command::RemoveNode(num) => {
                 if num == my_node_num {
                     return Err(CommandError::OwnNode);
@@ -1726,7 +1747,10 @@ impl Core {
                 }
                 self.send_admin(io, A::RemoveByNodenum(num));
             }
-            Command::ResetNodeDb => self.send_admin(io, A::NodedbReset(true)),
+            Command::ResetNodeDb => {
+                self.reboot_expected = Some((Instant::now(), "its node database was emptied"));
+                self.send_admin(io, A::NodedbReset(true))
+            }
         }
         Ok(())
     }

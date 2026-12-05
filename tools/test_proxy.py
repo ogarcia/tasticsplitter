@@ -416,8 +416,9 @@ class Env:
                 "--log-level", "debug",
                 *panel_args,
             ],
-            stdout=subprocess.DEVNULL,
-            stderr=open(os.path.join(self.data_dir, "proxy.log"), "w"),
+            # What it logs goes to stdout; both are kept for the tests that read it.
+            stdout=open(os.path.join(self.data_dir, "proxy.log"), "w"),
+            stderr=subprocess.STDOUT,
         )
         await self.wait_listening(self.ports[0])
         return self
@@ -746,6 +747,43 @@ async def test_local_admin_triggers_resync(env: Env):
     b.close()
 
 
+async def test_settings_change_reboot_expected(env: Env):
+    """The firmware reboots a few seconds after most settings changes: the
+    splitter takes the loss for that, not for another client on the node,
+    and comes back."""
+    a = await env.client()
+    admin = admin_pb2.AdminMessage(set_owner=mesh_pb2.User(long_name="Rebooting Radio"))
+    a.send(
+        mesh_pb2.ToRadio(
+            packet=mesh_pb2.MeshPacket(
+                to=MY_NODE,
+                id=0x4005,
+                decoded=mesh_pb2.Data(
+                    portnum=portnums_pb2.ADMIN_APP, payload=admin.SerializeToString()
+                ),
+            )
+        )
+    )
+    await a.expect(is_queue_status(0x4005))
+    proxy_log = pathlib.Path(env.data_dir, "proxy.log")
+    for _ in range(100):
+        if "radio rebooting after a settings change" in proxy_log.read_text():
+            break
+        await asyncio.sleep(0.2)
+    else:
+        if not env.radio.events("power"):
+            raise Skip("this fake-meshtastic does not reboot after settings changes")
+        raise AssertionError("the radio rebooted, the splitter did not say so")
+    assert "another client may" not in proxy_log.read_text()
+    await env.wait_listening(env.ports[0], timeout=30)
+    b = await env.client()
+    names = node_names(await (await env.client(1, handshake=False)).handshake())
+    assert names[MY_NODE] == "Rebooting Radio", names
+    env.radio.inject_text("after the reboot")
+    await b.expect(is_text("after the reboot"))
+    b.close()
+
+
 async def test_admin_response_to_requester_only(env: Env):
     a = await env.client()
     b = await env.client(1)
@@ -1006,6 +1044,7 @@ TESTS = [
     test_own_messages_not_replayed,
     test_new_node_reaches_cache,
     test_local_admin_triggers_resync,
+    test_settings_change_reboot_expected,
     test_admin_response_to_requester_only,
     test_radio_loss_closes_clients,
     test_history_after_handshake,
