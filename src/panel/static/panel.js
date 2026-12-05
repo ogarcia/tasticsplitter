@@ -567,8 +567,12 @@ function drawRadio() {
     figure(d?.voltage ? `${d.voltage.toFixed(2)} V` : "—", "voltage"),
     figure(uptime != null ? duration(uptime).replace(/ \d+s$/, "") : "—", "uptime"));
   const bars = dev.filter((s) => s.battery != null && s.battery <= 100);
-  $("rd-battery").replaceChildren(bars.length
-    ? hourBars(bars.map((s) => ({ at: s.at, v: s.battery })), { unit: " %", digits: 0, max: 100, low: true, W: chartWidth("rd-battery") })
+  const batteryOpts = { unit: " %", digits: 0, max: 100, low: true, W: chartWidth("rd-battery") };
+  const batteryPoints = bars.map((s) => ({ at: s.at, v: s.battery }));
+  $("rd-battery").replaceChildren(dayHas("battery")
+    ? dayBars("battery", batteryPoints, batteryOpts)
+    : bars.length
+    ? hourBars(batteryPoints, batteryOpts)
     : el("p", { className: "faint" }, d?.battery > 100 ? "on external power, no battery to chart" : "not said yet: the radio says it every few minutes"));
 
   // Air: how busy the channel is, what it sends, and the queue.
@@ -579,8 +583,11 @@ function drawRadio() {
     figure(air ? `${air.channel_utilization.toFixed(1)} %` : "—", "channel use"),
     figure(air ? `${(air.air_util_tx ?? 0).toFixed(2)} %` : "—", "air tx"),
     figure(q.max ? `${q.free}/${q.max}` : "—", "tx queue"));
-  $("rd-util").replaceChildren(util.length
-    ? hourBars(util.map((s) => ({ at: s.at, v: s.channel_utilization })), { unit: " %", W: chartWidth("rd-util") })
+  const utilPoints = util.map((s) => ({ at: s.at, v: s.channel_utilization }));
+  $("rd-util").replaceChildren(dayHas("util")
+    ? dayBars("util", utilPoints, { unit: " %", W: chartWidth("rd-util") })
+    : util.length
+    ? hourBars(utilPoints, { unit: " %", W: chartWidth("rd-util") })
     : el("p", { className: "faint" }, "the radio has not reported it yet"));
 
   // Channels, each in a line.
@@ -793,6 +800,239 @@ function legend() {
     el("span", {}, el("i", { className: "s2" }), "sent"));
 }
 
+// --- History: the figures the database keeps, an hour a row ---
+
+const HOUR = 3600, DAY = 86_400;
+// Seconds east of UTC, so days start at local midnight.
+const tzOffset = () => -new Date().getTimezoneOffset() * 60;
+// The starts of `count` steps of `step` seconds, the last the one now is in.
+function stepStarts(step, count) {
+  const off = tzOffset(), now = Math.floor(Date.now() / 1000);
+  const end = Math.floor((now + off) / step) * step - off + step;
+  return Array.from({ length: count }, (_, i) => end - (count - i) * step);
+}
+const readHistory = (since, step) => api(`/stats/history?since=${since}&step=${step}&offset=${tzOffset()}`);
+
+// The last day, hour by hour, for the cards: read again a minute later at
+// the soonest.
+let day = null, dayRead = 0;
+async function loadDay() {
+  if (Date.now() - dayRead < 60_000) return;
+  dayRead = Date.now();
+  try {
+    const starts = stepStarts(HOUR, 24);
+    day = { starts, ...(await readHistory(starts[0], HOUR)) };
+  } catch (e) {
+    console.warn(e);
+  }
+}
+
+// How a step is named: under its bar, and when hovered.
+function stepNames(step, span) {
+  const at = (t, o) => new Date(t * 1000).toLocaleString([], o);
+  const HM = { hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
+  const tick = span <= DAY ? (t) => at(t, HM)
+    : span <= 120 * DAY ? (t) => at(t, { day: "numeric", month: "short" })
+    : (t) => at(t, { month: "short" });
+  // Months say their year on the first label and in January.
+  const label = span <= 120 * DAY ? (t) => tick(t)
+    : (t, first) => (first || new Date(t * 1000).getMonth() === 0 ? at(t, { month: "short", year: "numeric" }) : tick(t));
+  const date = (t) => at(t, { weekday: "short", day: "numeric", month: "short" });
+  const tip = step < DAY ? (t) => `${date(t)} ${at(t, HM)}–${at(t + step, HM)}`
+    : step === DAY ? date
+    : (t) => `${at(t, { day: "numeric", month: "short" })} – ${at(Math.min(t + step - DAY, Date.now() / 1000), { day: "numeric", month: "short", year: "numeric" })}`;
+  return { tick, label, tip };
+}
+
+// Bars, one per step: heard and sent stacked (traffic), or a measure's
+// average. A step with no row is one the splitter was not running in: no
+// bar, and the tip says so. Labels under the bars where the day (or the
+// month) changes, at least `gap` pixels apart.
+function stepChart(kind, starts, steps, step, { W = 720, H = 140, gap = 56, max: top, unit = "", digits = 1, first = null } = {}) {
+  const B = 18;
+  const rows = new Map(steps.map((s) => [s.start, s]));
+  const value = (s) => (kind === "traffic" ? s.heard + s.sent : s[kind]);
+  const max = top ?? Math.max(kind === "traffic" ? 1 : 0.1, ...steps.map((s) => value(s) ?? 0));
+  const { tick, label, tip: when } = stepNames(step, starts.length * step);
+  const w = W / starts.length;
+  const chart = svg("svg", { viewBox: `0 0 ${W} ${H + B}`, class: "columns", role: "img" },
+    svg("line", { x1: 0, x2: W, y1: H, y2: H, class: "axis" }));
+  let lastTick = -Infinity;
+  starts.forEach((start, i) => {
+    const s = rows.get(start);
+    const x = i * w + (w > 3 ? 1 : 0), bw = Math.max(1, w - (w > 3 ? 2 : 0));
+    let said;
+    const g = svg("g", {});
+    if (!s) said = first != null && start + step <= first ? "before the first hour kept" : "the splitter was not running";
+    else if (kind === "traffic") {
+      said = `${s.heard} heard · ${s.sent} sent`;
+      const hh = (s.heard / max) * (H - 4), hs = (s.sent / max) * (H - 4);
+      if (hh) g.append(svg("rect", { x, y: H - hh, width: bw, height: hh, rx: w > 6 ? 2 : 0, class: "s1" }));
+      if (hs) g.append(svg("rect", { x, y: H - hh - hs - (hh ? 2 : 0), width: bw, height: hs, rx: w > 6 ? 2 : 0, class: "s2" }));
+    } else if (s[kind] == null) said = "no report";
+    else {
+      const n = s[`${kind}_reports`];
+      said = `${s[kind].toFixed(digits)}${unit}, ${n} report${n === 1 ? "" : "s"}`;
+      const bh = Math.max(1, (s[kind] / max) * (H - 4));
+      g.append(svg("rect", { x, y: H - bh, width: bw, height: bh, rx: w > 6 ? 1 : 0, class: "s1" }));
+    }
+    g.prepend(tip(`${when(start)} · ${said}`));
+    g.append(svg("rect", { x: i * w, y: 0, width: w, height: H, class: "hit" }));
+    chart.append(g);
+    const cx = i * w + w / 2;
+    if ((i === 0 || tick(start) !== tick(start - step)) && cx - lastTick >= gap && (i === 0 || cx <= W - gap / 3)) {
+      const t = svg("text", { x: i ? cx : 0, y: H + 13, class: "tick", "text-anchor": i ? "middle" : "start" });
+      t.textContent = label(start, i === 0);
+      chart.append(t);
+      lastTick = i ? cx : gap / 2;
+    }
+  });
+  return chart;
+}
+
+// A measure over the last day, for a card: the kept hours, with what the
+// radio said last (or what the hours say, after a restart).
+function dayBars(kind, samples, { unit = "", digits = 1, max, low = false, W }) {
+  const values = samples.map((s) => s.v);
+  const steps = day.steps.filter((s) => s[kind] != null);
+  const kept = steps.map((s) => s[kind]);
+  const pick = (v) => (low ? Math.min(...v) : Math.max(...v));
+  const edge = `${low ? "low" : "peak"} ${pick([...values, ...kept]).toFixed(digits)}${unit}`;
+  const now = values.length ? `now ${values[values.length - 1].toFixed(digits)}${unit}` : `last hour kept ${kept[kept.length - 1].toFixed(digits)}${unit}`;
+  return el("div", {}, stepChart(kind, day.starts, day.steps, HOUR, { W, H: 48, max, unit, digits, gap: 64, first: day.first }),
+    el("p", { className: "dim chart-note" }, `${now} · ${edge}`));
+}
+const dayHas = (kind) => day?.steps.some((s) => s[kind] != null);
+
+// --- A chart opened: the same, bigger, over longer spans ---
+
+const RANGES = [["24h", DAY], ["7d", 7 * DAY], ["30d", 30 * DAY], ["3m", 91 * DAY], ["1y", 365 * DAY], ["all", null]];
+const STEPS = [HOUR, 3 * HOUR, 6 * HOUR, 12 * HOUR, DAY, 2 * DAY, 3 * DAY, 7 * DAY, 14 * DAY, 28 * DAY];
+const CHARTS = {
+  traffic: { title: "traffic" },
+  battery: { title: "battery", unit: " %", digits: 0, max: 100, low: true },
+  util: { title: "channel use", unit: " %", digits: 1 },
+};
+const opened = { kind: null, range: "24h", first: null };
+
+// The spans there is something kept for: a day always, and each longer
+// one once the kept hours go back past the one before it.
+function rangesKept(first) {
+  const now = Date.now() / 1000;
+  return RANGES.filter(([, span], i) => {
+    if (i === 0) return true;
+    if (first == null) return false;
+    const before = RANGES[i - 1][1];
+    return span == null ? first < now - RANGES[RANGES.length - 2][1] : first < now - before;
+  });
+}
+
+async function openChart(kind) {
+  opened.kind = kind;
+  $("chart-title").textContent = CHARTS[kind].title;
+  $("chart-legend").replaceChildren(kind === "traffic" ? legend() : "");
+  if (!$("chart-dialog").open) $("chart-dialog").showModal();
+  await drawChart();
+}
+
+async function drawChart() {
+  const kind = opened.kind, spec = CHARTS[kind];
+  const W = chartWidth("chart-plot");
+  const now = Math.floor(Date.now() / 1000);
+  const ranges = rangesKept(opened.first);
+  if (!ranges.some(([k]) => k === opened.range)) opened.range = "24h";
+  const span = RANGES.find(([k]) => k === opened.range)[1] ?? Math.max(DAY, now - (opened.first ?? now));
+  const fit = Math.max(12, Math.floor(W / 7));
+  const step = STEPS.find((s) => Math.ceil(span / s) <= fit) ?? STEPS[STEPS.length - 1];
+  const starts = stepStarts(step, Math.ceil(span / step));
+  let got;
+  try {
+    got = await readHistory(starts[0], step);
+  } catch (e) {
+    $("chart-plot").replaceChildren(el("p", { className: "bad" }, "could not read the kept figures"));
+    return;
+  }
+  if (opened.kind !== kind) return;
+  // The first hour kept may open longer spans: draw the pills again.
+  const known = opened.first;
+  opened.first = got.first;
+  if (known !== got.first && rangesKept(got.first).length !== ranges.length) return drawChart();
+  drawRanges(ranges);
+
+  const steps = got.steps;
+  const narrow = matchMedia("(max-width: 700px)").matches;
+  $("chart-plot").replaceChildren(steps.length
+    ? stepChart(kind, starts, steps, step, { W, H: narrow ? 120 : 180, max: spec.max, unit: spec.unit, digits: spec.digits, first: got.first, gap: 64 })
+    : el("p", { className: "faint" }, "nothing kept for this span yet"));
+
+  // What it comes to, over the span.
+  const { tip: when } = stepNames(step, starts.length * step);
+  const have = new Set(steps.map((s) => s.start));
+  const off = starts.filter((t) => got.first != null && t + step > got.first && !have.has(t)).length;
+  const missing = off > 0 ? ` · ${off} ${step === HOUR ? "hour" : "step"}${off === 1 ? "" : "s"} with the splitter not running` : "";
+  let note, head, cells;
+  if (kind === "traffic") {
+    const heard = steps.reduce((n, s) => n + s.heard, 0), sent = steps.reduce((n, s) => n + s.sent, 0);
+    note = `${heard.toLocaleString()} heard · ${sent.toLocaleString()} sent`;
+    head = ["when", "heard", "sent"];
+    cells = (s) => [when(s.start), s.heard.toLocaleString(), s.sent.toLocaleString()];
+  } else {
+    const said = steps.filter((s) => s[kind] != null);
+    const n = said.reduce((a, s) => a + s[`${kind}_reports`], 0);
+    const avg = n ? said.reduce((a, s) => a + s[kind] * s[`${kind}_reports`], 0) / n : null;
+    const values = said.map((s) => s[kind]);
+    const edge = spec.low ? `low ${Math.min(...values).toFixed(spec.digits)}` : `peak ${Math.max(...values).toFixed(spec.digits)}`;
+    note = avg == null ? "no report in this span" : `average ${avg.toFixed(spec.digits)}${spec.unit} · ${edge}${spec.unit} · ${n} reports`;
+    head = ["when", "average", "reports"];
+    cells = (s) => [when(s.start), s[kind] == null ? "—" : `${s[kind].toFixed(spec.digits)}${spec.unit}`, String(s[`${kind}_reports`])];
+  }
+  const each = step === HOUR ? "an hour" : step < DAY ? `${step / HOUR} hours` : step === DAY ? "a day" : `${step / DAY} days`;
+  $("chart-note").textContent = `${note} · a bar is ${each}${missing}`;
+  $("chart-table").replaceChildren(el("table", {},
+    el("thead", {}, el("tr", {}, ...head.map((h, i) => el("th", { className: i ? "n" : "" }, h)))),
+    el("tbody", {}, ...steps.slice().reverse().map((s) =>
+      el("tr", {}, ...cells(s).map((c, i) => el("td", { className: i ? "n" : "" }, c)))))));
+}
+
+function drawRanges(ranges) {
+  const box = $("chart-ranges");
+  const at = Math.max(0, ranges.findIndex(([k]) => k === opened.range));
+  box.style.setProperty("--n", ranges.length);
+  box.style.setProperty("--at", at);
+  // Built again only when the spans change, so the keys stay on them.
+  const keys = ranges.map(([k]) => k).join();
+  if (box.dataset.keys !== keys) {
+    box.dataset.keys = keys;
+    box.replaceChildren(el("span", { className: "thumb", "aria-hidden": "true" }), ...ranges.map(([k]) => {
+      const input = el("input", { type: "radio", name: "chart-range", value: k });
+      input.addEventListener("change", () => {
+        opened.range = k;
+        drawChart();
+      });
+      return el("label", {}, input, k);
+    }));
+  }
+  for (const input of box.querySelectorAll("input")) input.checked = input.value === opened.range;
+}
+
+$("chart-close").addEventListener("click", () => $("chart-dialog").close());
+$("chart-dialog").addEventListener("click", (e) => e.target === $("chart-dialog") && $("chart-dialog").close());
+$("chart-dialog").addEventListener("close", () => (opened.kind = null));
+for (const box of document.querySelectorAll("[data-chart]")) {
+  const kind = box.dataset.chart;
+  box.tabIndex = 0;
+  box.setAttribute("role", "button");
+  box.setAttribute("aria-label", `${CHARTS[kind].title}: open it over longer spans`);
+  box.title = "Open it over longer spans";
+  box.addEventListener("click", () => openChart(kind));
+  box.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      openChart(kind);
+    }
+  });
+}
+
 // Horizontal bars: a label, heard and sent stacked, the total.
 function barList(rows) {
   const max = Math.max(1, ...rows.map((r) => r.heard + r.sent));
@@ -810,6 +1050,7 @@ let health = null;
 
 async function loadHealth() {
   health = await api("/radio/health");
+  await loadDay();
   drawRadio();
 }
 
@@ -1826,7 +2067,8 @@ async function loadDatabase() {
     figure(bytes(db.size), db.free ? `${bytes(db.free)} to give back` : "size"),
     figure(String(db.messages), "messages"),
     figure(String(db.clients), "apps remembered"));
-  $("database-span").textContent = db.messages ? `messages from ${clock(db.oldest_message)} to ${clock(db.newest_message)}` : "no messages kept";
+  const kept = db.messages ? `messages from ${clock(db.oldest_message)} to ${clock(db.newest_message)}` : "no messages kept";
+  $("database-span").textContent = db.hours ? `${kept} · ${db.hours.toLocaleString()} hours of charts since ${clock(db.first_hour)}` : kept;
 }
 
 // --- Doing things ---
@@ -1936,8 +2178,11 @@ function drawStatus() {
       el("span", { className: etone === "ok" ? "dim" : etone }, `${c.encryption === "key" ? "own key" : c.encryption === "default" ? "default key" : enc}${mqtt}`));
   }) : [el("p", { className: "faint" }, "not known yet")]));
   const util = (health?.device?.length ? health.device : health?.local_stats ?? []).filter((s) => s.channel_utilization != null);
-  $("st-util").replaceChildren(util.length
-    ? hourBars(util.map((s) => ({ at: s.at, v: s.channel_utilization })), { unit: " %", W: chartWidth("st-util") })
+  const utilPoints = util.map((s) => ({ at: s.at, v: s.channel_utilization }));
+  $("st-util").replaceChildren(dayHas("util")
+    ? dayBars("util", utilPoints, { unit: " %", W: chartWidth("st-util") })
+    : util.length
+    ? hourBars(utilPoints, { unit: " %", W: chartWidth("st-util") })
     : el("p", { className: "faint" }, "the radio has not reported it yet"));
 
   if (stats) {

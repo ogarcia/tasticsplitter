@@ -65,7 +65,7 @@ const JS: &str = include_str!("static/panel.js");
         (name = "messages", description = "The messages kept for the apps"),
         (name = "events", description = "What changes, as it changes"),
         (name = "database", description = "The splitter's own database"),
-        (name = "traffic", description = "What went through, kept in memory"),
+        (name = "traffic", description = "What went through, kept in memory; its hourly figures, in the database too"),
         (name = "activity", description = "What the splitter did, kept in memory"),
     ),
     components(schemas(api::ApiError)),
@@ -394,6 +394,9 @@ mod tests {
                     Query::Health(reply) => {
                         let _ = reply.send(traffic.health_reports());
                     }
+                    Query::Hours(reply) => {
+                        let _ = reply.send(traffic.hours_now());
+                    }
                     Query::Config(reply) => {
                         use pb::config::PayloadVariant as C;
                         use pb::from_radio::PayloadVariant as V;
@@ -602,6 +605,24 @@ mod tests {
         assert_eq!(stats["counts"]["apps"], 1);
         assert_eq!(stats["apps"][0]["acked"], 1);
         assert_eq!(stats["hourly"].as_array().unwrap().len(), 24);
+
+        // The hours going on are written, then read back.
+        let (status, _, body) = ask(app(None).await, get("/api/v1/stats/history")).await;
+        assert_eq!(status, StatusCode::OK);
+        let history = json(&body);
+        assert_eq!(history["step"], 3600);
+        let steps = history["steps"].as_array().unwrap();
+        assert_eq!(steps.last().unwrap()["heard"], 2);
+        assert_eq!(steps.last().unwrap()["sent"], 1);
+        assert_eq!(history["first"], steps[0]["start"]);
+        for bad in ["step=600", "step=5400", "offset=90000", "since=0"] {
+            let (status, _, _) = ask(
+                app(None).await,
+                get(&format!("/api/v1/stats/history?{bad}")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+        }
 
         let (_, _, body) = ask(app(None).await, get("/api/v1/radio")).await;
         assert_eq!(json(&body)["channels"][0]["encryption"], "default");

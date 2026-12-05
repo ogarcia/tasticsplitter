@@ -31,6 +31,30 @@ pub struct NewMessage<'a> {
 pub struct Retention {
     pub messages_days: u32,
     pub clients_days: u32,
+    /// The panel's hourly figures.
+    pub hours_days: u32,
+}
+
+/// What an hour (or a longer span, when added up) of traffic and radio
+/// health came to. Measures are kept as a sum and a count, so spans add
+/// up and the average is the sum over the count. A span with no row is
+/// one the splitter was not running in.
+#[derive(Debug, Clone, Default, PartialEq, sqlx::FromRow)]
+#[cfg_attr(not(feature = "panel"), allow(dead_code))]
+pub struct HourRow {
+    /// Unix time it starts at.
+    pub start: i64,
+    pub heard: i64,
+    pub sent: i64,
+    /// Battery percent, from the radio's device metrics (not on power).
+    pub battery_sum: f64,
+    pub battery_n: i64,
+    /// Channel utilization percent.
+    pub util_sum: f64,
+    pub util_n: i64,
+    /// Airtime the radio's own transmissions took, percent.
+    pub air_sum: f64,
+    pub air_n: i64,
 }
 
 /// A stored message, as the panel lists it.
@@ -73,12 +97,16 @@ pub struct DbStats {
     pub oldest: Option<i64>,
     pub newest: Option<i64>,
     pub clients: i64,
+    /// Hours of figures kept, and the first of them.
+    pub hours: i64,
+    pub first_hour: Option<i64>,
 }
 
 #[derive(Debug, Default)]
 pub struct PurgeStats {
     pub messages: u64,
     pub clients: u64,
+    pub hours: u64,
 }
 
 impl Store {
@@ -137,7 +165,88 @@ impl Store {
         .execute(&self.pool)
         .await?;
 
+        // The panel's figures, an hour a row, written as the hour goes.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS hours (
+                start INTEGER PRIMARY KEY,
+                heard INTEGER NOT NULL,
+                sent INTEGER NOT NULL,
+                battery_sum REAL NOT NULL,
+                battery_n INTEGER NOT NULL,
+                util_sum REAL NOT NULL,
+                util_n INTEGER NOT NULL,
+                air_sum REAL NOT NULL,
+                air_n INTEGER NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+
         Ok(())
+    }
+
+    // --- Hours ---
+
+    /// Write these hours as they are now, over what was kept of them.
+    #[cfg_attr(not(feature = "panel"), allow(dead_code))]
+    pub async fn save_hours(&self, hours: &[HourRow]) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for h in hours {
+            sqlx::query(
+                "INSERT INTO hours
+                     (start, heard, sent, battery_sum, battery_n, util_sum, util_n, air_sum, air_n)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(start) DO UPDATE SET
+                     heard = excluded.heard, sent = excluded.sent,
+                     battery_sum = excluded.battery_sum, battery_n = excluded.battery_n,
+                     util_sum = excluded.util_sum, util_n = excluded.util_n,
+                     air_sum = excluded.air_sum, air_n = excluded.air_n",
+            )
+            .bind(h.start)
+            .bind(h.heard)
+            .bind(h.sent)
+            .bind(h.battery_sum)
+            .bind(h.battery_n)
+            .bind(h.util_sum)
+            .bind(h.util_n)
+            .bind(h.air_sum)
+            .bind(h.air_n)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The hours kept from `since` (unix time) on, added up in spans of
+    /// `step` seconds that start at multiples of it, shifted by `offset`
+    /// seconds (a time zone's, for days that start at local midnight).
+    /// Oldest first; spans with no hour kept are left out.
+    #[cfg_attr(not(feature = "panel"), allow(dead_code))]
+    pub async fn hours(&self, since: i64, step: i64, offset: i64) -> Result<Vec<HourRow>> {
+        let step = step.max(3600);
+        Ok(sqlx::query_as(
+            "SELECT ((start + ?3) / ?2) * ?2 - ?3 AS start,
+                    SUM(heard) AS heard, SUM(sent) AS sent,
+                    SUM(battery_sum) AS battery_sum, SUM(battery_n) AS battery_n,
+                    SUM(util_sum) AS util_sum, SUM(util_n) AS util_n,
+                    SUM(air_sum) AS air_sum, SUM(air_n) AS air_n
+             FROM hours WHERE start >= ?1
+             GROUP BY 1 ORDER BY 1",
+        )
+        .bind(since)
+        .bind(step)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// The first hour kept, if any.
+    #[cfg_attr(not(feature = "panel"), allow(dead_code))]
+    pub async fn first_hour(&self) -> Result<Option<i64>> {
+        Ok(sqlx::query_scalar("SELECT MIN(start) FROM hours")
+            .fetch_one(&self.pool)
+            .await?)
     }
 
     // --- Messages ---
@@ -267,6 +376,10 @@ impl Store {
         let clients: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM clients")
             .fetch_one(&self.pool)
             .await?;
+        let (hours, first_hour): (i64, Option<i64>) =
+            sqlx::query_as("SELECT COUNT(*), MIN(start) FROM hours")
+                .fetch_one(&self.pool)
+                .await?;
         Ok(DbStats {
             size: pages * page_size,
             free: free * page_size,
@@ -274,6 +387,8 @@ impl Store {
             oldest,
             newest,
             clients,
+            hours,
+            first_hour,
         })
     }
 
@@ -356,6 +471,14 @@ impl Store {
         if retention.clients_days > 0 {
             stats.clients = sqlx::query("DELETE FROM clients WHERE last_connected_at < ?1")
                 .bind(cutoff(retention.clients_days))
+                .execute(&self.pool)
+                .await?
+                .rows_affected();
+        }
+
+        if retention.hours_days > 0 {
+            stats.hours = sqlx::query("DELETE FROM hours WHERE start < ?1")
+                .bind(cutoff(retention.hours_days))
                 .execute(&self.pool)
                 .await?
                 .rows_affected();
@@ -487,5 +610,60 @@ mod tests {
         store.advance_client_cursor(4403, 5).await.unwrap();
         store.advance_client_cursor(4403, 3).await.unwrap();
         assert_eq!(store.client_cursor(4403).await.unwrap(), Some(5));
+    }
+
+    #[tokio::test]
+    async fn hours_add_up_in_steps() {
+        const H: i64 = 3600;
+        let store = open_memory().await;
+        let hour = |start, heard, battery: Option<f64>| HourRow {
+            start,
+            heard,
+            battery_sum: battery.unwrap_or(0.0),
+            battery_n: i64::from(battery.is_some()),
+            ..Default::default()
+        };
+        store
+            .save_hours(&[
+                hour(0, 1, Some(90.0)),
+                hour(H, 2, None),
+                hour(2 * H, 3, Some(70.0)),
+            ])
+            .await
+            .unwrap();
+        // Written again as the hour goes: the last one counts.
+        store
+            .save_hours(&[hour(2 * H, 5, Some(70.0))])
+            .await
+            .unwrap();
+
+        let hourly = store.hours(0, H, 0).await.unwrap();
+        assert_eq!(
+            hourly.iter().map(|h| h.heard).collect::<Vec<_>>(),
+            [1, 2, 5]
+        );
+        let two = store.hours(0, 2 * H, 0).await.unwrap();
+        assert_eq!(two.len(), 2);
+        assert_eq!((two[0].start, two[0].heard, two[0].battery_n), (0, 3, 1));
+        // Shifted an hour, the steps start an hour earlier.
+        let shifted = store.hours(0, 2 * H, H).await.unwrap();
+        assert_eq!(
+            shifted
+                .iter()
+                .map(|h| (h.start, h.heard))
+                .collect::<Vec<_>>(),
+            [(-H, 1), (H, 7)]
+        );
+        assert_eq!(store.hours(H, H, 0).await.unwrap().len(), 2);
+        assert_eq!(store.first_hour().await.unwrap(), Some(0));
+
+        // Old enough to go, with a retention.
+        let retention = Retention {
+            messages_days: 0,
+            clients_days: 0,
+            hours_days: 1,
+        };
+        assert_eq!(store.maintain(&retention).await.unwrap().hours, 3);
+        assert_eq!(store.first_hour().await.unwrap(), None);
     }
 }

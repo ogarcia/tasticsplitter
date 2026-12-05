@@ -55,6 +55,7 @@ pub fn router() -> OpenApiRouter<AppState> {
         .routes(routes!(packets))
         .routes(routes!(packet))
         .routes(routes!(stats))
+        .routes(routes!(history))
         .routes(routes!(health))
         .routes(routes!(config))
         .routes(routes!(contact))
@@ -86,6 +87,9 @@ pub enum ApiError {
     NoContact,
     /// No such packet in the log: never, or gone from it.
     UnknownPacket,
+    /// A history's step is a whole number of hours, its offset within
+    /// 14 hours, and it spans 2000 steps at most.
+    BadSpan,
 }
 
 impl IntoResponse for ApiError {
@@ -99,7 +103,7 @@ impl IntoResponse for ApiError {
             | ApiError::UnknownClient
             | ApiError::NoContact
             | ApiError::UnknownPacket => StatusCode::NOT_FOUND,
-            ApiError::OwnNode | ApiError::BadNode => StatusCode::BAD_REQUEST,
+            ApiError::OwnNode | ApiError::BadNode | ApiError::BadSpan => StatusCode::BAD_REQUEST,
         };
         (status, Json(self)).into_response()
     }
@@ -707,6 +711,10 @@ pub struct Database {
     newest_message: Option<i64>,
     /// App identities (ports) it remembers.
     clients: i64,
+    /// Hours of figures kept for the panel's charts, and when the first
+    /// of them starts (unix time).
+    hours: i64,
+    first_hour: Option<i64>,
 }
 
 /// What the splitter's database holds.
@@ -721,6 +729,8 @@ async fn database(State(state): State<AppState>) -> Result<Json<Database>, ApiEr
         oldest_message: stats.oldest,
         newest_message: stats.newest,
         clients: stats.clients,
+        hours: stats.hours,
+        first_hour: stats.first_hour,
     }))
 }
 
@@ -876,6 +886,95 @@ async fn packets(
     responses((status = 200, body = traffic::Stats), (status = 503, body = ApiError)))]
 async fn stats(State(state): State<AppState>) -> Result<Json<traffic::Stats>, ApiError> {
     Ok(Json(ask(&state, core::Query::Stats).await?))
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct Span {
+    /// Unix time to start from; a day ago if not given.
+    since: Option<i64>,
+    /// Seconds each step adds up: a whole number of hours, an hour if not
+    /// given.
+    step: Option<i64>,
+    /// Seconds east of UTC the steps are counted in, so days start at
+    /// local midnight: 7200 for UTC+2. 0 if not given.
+    offset: Option<i64>,
+}
+
+/// The figures of a stretch of time, added up.
+#[derive(Serialize, ToSchema)]
+pub struct Step {
+    /// Unix time it starts at.
+    start: i64,
+    /// Packets heard from the mesh and said by the radio.
+    heard: i64,
+    /// Packets the apps and the panel sent.
+    sent: i64,
+    /// Average battery percent, `null` with no report (or on power).
+    battery: Option<f64>,
+    battery_reports: i64,
+    /// Average channel utilization percent, `null` with no report.
+    util: Option<f64>,
+    util_reports: i64,
+    /// Average airtime of the radio's own transmissions, percent.
+    air_tx: Option<f64>,
+}
+
+/// The kept figures, step by step.
+#[derive(Serialize, ToSchema)]
+pub struct History {
+    /// When the first hour kept starts (unix time); `null` with none.
+    first: Option<i64>,
+    /// Seconds a step adds up.
+    step: i64,
+    /// Oldest first. A step missing is one the splitter was not running
+    /// in, not one with nothing heard.
+    steps: Vec<Step>,
+}
+
+/// Traffic, battery and channel use, an hour at a time as the splitter
+/// keeps them (as long as `--stats-retention-days` says), added up in
+/// longer steps if asked.
+#[utoipa::path(get, path = "/stats/history", tag = "traffic", params(Span),
+    responses((status = 200, body = History), (status = 400, body = ApiError),
+        (status = 500, body = ApiError), (status = 503, body = ApiError)))]
+async fn history(
+    State(state): State<AppState>,
+    Query(span): Query<Span>,
+) -> Result<Json<History>, ApiError> {
+    const HOUR: i64 = 3600;
+    let now = chrono::Utc::now().timestamp();
+    let step = span.step.unwrap_or(HOUR);
+    let since = span.since.unwrap_or(now - 24 * HOUR);
+    let offset = span.offset.unwrap_or(0);
+    if step < HOUR || step % HOUR != 0 || offset.abs() > 14 * HOUR || (now - since) / step > 2000 {
+        return Err(ApiError::BadSpan);
+    }
+    // The hours going on are written first, to count to this very moment.
+    let live = ask(&state, core::Query::Hours).await?;
+    state.store.save_hours(&live).await?;
+    let mean = |sum: f64, n: i64| (n > 0).then(|| sum / n as f64);
+    let steps = state
+        .store
+        .hours(since, step, offset)
+        .await?
+        .into_iter()
+        .map(|r| Step {
+            start: r.start,
+            heard: r.heard,
+            sent: r.sent,
+            battery: mean(r.battery_sum, r.battery_n),
+            battery_reports: r.battery_n,
+            util: mean(r.util_sum, r.util_n),
+            util_reports: r.util_n,
+            air_tx: mean(r.air_sum, r.air_n),
+        })
+        .collect();
+    Ok(Json(History {
+        first: state.store.first_hour().await?,
+        step,
+        steps,
+    }))
 }
 
 /// The radio's reports on itself since the splitter started (local stats

@@ -122,6 +122,16 @@ pub struct Cli {
     )]
     pub clients_retention_days: u32,
 
+    /// Days to keep the panel's hourly figures: traffic, battery and
+    /// channel use, charted back to when they began (0 = forever)
+    #[cfg(feature = "panel")]
+    #[arg(
+        long,
+        default_value_t = 180,
+        env = "TASTICSPLITTER_STATS_RETENTION_DAYS"
+    )]
+    pub stats_retention_days: u32,
+
     /// Address of the web panel and its API. Only this machine by
     /// default: serving it anywhere else is a decision to make, not a
     /// default to inherit
@@ -179,6 +189,10 @@ impl Cli {
             retention: Retention {
                 messages_days: self.messages_retention_days,
                 clients_days: self.clients_retention_days,
+                #[cfg(feature = "panel")]
+                hours_days: self.stats_retention_days,
+                #[cfg(not(feature = "panel"))]
+                hours_days: 0,
             },
             resync_minutes: self.resync_minutes,
             reconnect_max: std::time::Duration::from_secs(self.reconnect_max_seconds),

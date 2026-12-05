@@ -1,8 +1,10 @@
 //! What went through the splitter, for the panel: the last packets heard
 //! from the radio or sent by the apps and the panel, counters since the
 //! start, the radio's own health reports, traceroute answers and who
-//! hears whom. All in memory, gone on a restart, and kept only in a build
-//! with the panel: without it the core records nothing.
+//! hears whom. All in memory, gone on a restart, but for the hourly
+//! figures, which the core also keeps in the database and starts from.
+//! Kept only in a build with the panel: without it the core records
+//! nothing.
 
 #[cfg(feature = "panel")]
 pub use imp::*;
@@ -65,6 +67,7 @@ mod imp {
     use utoipa::ToSchema;
 
     use super::Origin;
+    pub use crate::store::HourRow;
     use crate::summary;
 
     /// Packets the log keeps.
@@ -139,6 +142,65 @@ mod imp {
         pub start: i64,
         pub heard: u32,
         pub sent: u32,
+        /// The radio's health over the hour, for the database's figures.
+        #[serde(skip)]
+        pub battery: Mean,
+        #[serde(skip)]
+        pub util: Mean,
+        #[serde(skip)]
+        pub air: Mean,
+    }
+
+    /// A sum and how many went into it.
+    #[derive(Debug, Clone, Copy, Default)]
+    pub struct Mean {
+        pub sum: f64,
+        pub n: i64,
+    }
+
+    impl Mean {
+        fn add(&mut self, v: Option<f32>) {
+            if let Some(v) = v.filter(|v| v.is_finite()) {
+                self.sum += f64::from(v);
+                self.n += 1;
+            }
+        }
+    }
+
+    impl Hour {
+        fn row(&self) -> HourRow {
+            HourRow {
+                start: self.start,
+                heard: i64::from(self.heard),
+                sent: i64::from(self.sent),
+                battery_sum: self.battery.sum,
+                battery_n: self.battery.n,
+                util_sum: self.util.sum,
+                util_n: self.util.n,
+                air_sum: self.air.sum,
+                air_n: self.air.n,
+            }
+        }
+
+        fn from_row(r: &HourRow) -> Self {
+            Self {
+                start: r.start,
+                heard: u32::try_from(r.heard).unwrap_or(u32::MAX),
+                sent: u32::try_from(r.sent).unwrap_or(u32::MAX),
+                battery: Mean {
+                    sum: r.battery_sum,
+                    n: r.battery_n,
+                },
+                util: Mean {
+                    sum: r.util_sum,
+                    n: r.util_n,
+                },
+                air: Mean {
+                    sum: r.air_sum,
+                    n: r.air_n,
+                },
+            }
+        }
     }
 
     #[derive(Debug, Clone, Default, Serialize, ToSchema)]
@@ -205,7 +267,8 @@ mod imp {
         /// Unix time counting started at.
         pub since: i64,
         pub counts: Counts,
-        /// The last 24 hours, oldest first.
+        /// The last 24 hours, oldest first; those before the start as the
+        /// database kept them.
         pub hourly: Vec<Hour>,
         /// Most used first.
         pub ports: Vec<PortCount>,
@@ -542,9 +605,10 @@ mod imp {
             self.seq
         }
 
-        fn count_hour(&mut self, now: i64, heard: bool) {
+        /// The hour `now` (unix time) falls in, begun if it was not.
+        fn hour(&mut self, now: i64) -> &mut Hour {
             let start = now - now.rem_euclid(3600);
-            if self.hourly.back().is_none_or(|h| h.start != start) {
+            if self.hourly.back().is_none_or(|h| h.start < start) {
                 push_capped(
                     &mut self.hourly,
                     Hour {
@@ -554,13 +618,50 @@ mod imp {
                     HOURS as usize,
                 );
             }
-            if let Some(hour) = self.hourly.back_mut() {
-                if heard {
-                    hour.heard += 1;
-                } else {
-                    hour.sent += 1;
-                }
+            // A clock gone back counts in the last hour there is.
+            self.hourly.back_mut().expect("an hour was just begun")
+        }
+
+        fn count_hour(&mut self, now: i64, heard: bool) {
+            let hour = self.hour(now);
+            if heard {
+                hour.heard += 1;
+            } else {
+                hour.sent += 1;
             }
+        }
+
+        /// The hours the database kept, to go on from them after a
+        /// restart: the last day's, oldest first.
+        pub fn seed(&mut self, rows: &[HourRow]) {
+            self.seed_at(rows, chrono::Utc::now().timestamp());
+        }
+
+        fn seed_at(&mut self, rows: &[HourRow], now: i64) {
+            let this_hour = now - now.rem_euclid(3600);
+            let from = this_hour - (HOURS - 1) * 3600;
+            let mut hours: Vec<Hour> = rows
+                .iter()
+                .filter(|r| r.start >= from && r.start <= this_hour && r.start % 3600 == 0)
+                .map(Hour::from_row)
+                .collect();
+            hours.sort_by_key(|h| h.start);
+            self.hourly = hours.into();
+        }
+
+        /// This hour and the one before, as they are now, for the database;
+        /// this hour is begun if it was not, to say the splitter ran in it.
+        pub fn hours_now(&mut self) -> Vec<HourRow> {
+            self.hours_now_at(chrono::Utc::now().timestamp())
+        }
+
+        fn hours_now_at(&mut self, now: i64) -> Vec<HourRow> {
+            let start = self.hour(now).start;
+            self.hourly
+                .iter()
+                .filter(|h| h.start >= start - 3600)
+                .map(Hour::row)
+                .collect()
         }
 
         fn count_heard(&mut self, packet: &Packet) {
@@ -717,6 +818,21 @@ mod imp {
             let Ok(telemetry) = pb::Telemetry::decode(data.payload.as_slice()) else {
                 return;
             };
+            let hour = self.hour(at.div_euclid(1000));
+            match &telemetry.variant {
+                Some(V::LocalStats(s)) => {
+                    hour.util.add(Some(s.channel_utilization));
+                    hour.air.add(Some(s.air_util_tx));
+                }
+                Some(V::DeviceMetrics(m)) => {
+                    // Over 100 is on power: no battery to say.
+                    hour.battery
+                        .add(m.battery_level.filter(|b| *b <= 100).map(|b| b as f32));
+                    hour.util.add(m.channel_utilization);
+                    hour.air.add(m.air_util_tx);
+                }
+                _ => {}
+            }
             match telemetry.variant {
                 Some(V::LocalStats(s)) => push_capped(
                     &mut self.local_stats,
@@ -1231,6 +1347,79 @@ mod imp {
                 None,
                 "the radio is not heard"
             );
+        }
+
+        #[test]
+        fn hours_go_on_from_those_kept() {
+            const H: i64 = 3600;
+            let now = 100 * H + 600;
+            let mut t = Traffic::new();
+            t.seed_at(
+                &[
+                    // Too old for the last day, and not on the hour.
+                    HourRow {
+                        start: 70 * H,
+                        heard: 9,
+                        ..Default::default()
+                    },
+                    HourRow {
+                        start: 99 * H + 5,
+                        heard: 9,
+                        ..Default::default()
+                    },
+                    HourRow {
+                        start: 99 * H,
+                        heard: 4,
+                        sent: 1,
+                        ..Default::default()
+                    },
+                    HourRow {
+                        start: 100 * H,
+                        heard: 2,
+                        battery_sum: 80.0,
+                        battery_n: 1,
+                        ..Default::default()
+                    },
+                ],
+                now,
+            );
+            let device = |battery| pb::Telemetry {
+                time: 0,
+                variant: Some(pb::telemetry::Variant::DeviceMetrics(pb::DeviceMetrics {
+                    battery_level: Some(battery),
+                    channel_utilization: Some(12.5),
+                    ..Default::default()
+                })),
+            };
+            t.heard_at(
+                &packet(ME, PortNum::TelemetryApp, device(70).encode_to_vec()),
+                ME,
+                now * 1000,
+            );
+            // On power: no battery to say, but the channel still counts.
+            t.heard_at(
+                &packet(ME, PortNum::TelemetryApp, device(101).encode_to_vec()),
+                ME,
+                now * 1000,
+            );
+
+            let hours = t.hours_now_at(now);
+            assert_eq!(hours.len(), 2);
+            assert_eq!(
+                (hours[0].start, hours[0].heard, hours[0].sent),
+                (99 * H, 4, 1)
+            );
+            let this = &hours[1];
+            assert_eq!(this.start, 100 * H);
+            assert_eq!(this.heard, 4, "two kept and two heard now");
+            assert_eq!((this.battery_sum, this.battery_n), (150.0, 2));
+            assert_eq!((this.util_sum, this.util_n), (25.0, 2));
+            assert_eq!(t.stats_at(now).hourly.last().unwrap().heard, 4);
+
+            // An hour with nothing heard is still begun: the splitter ran.
+            let later = t.hours_now_at(102 * H);
+            assert_eq!(later.len(), 1);
+            assert_eq!((later[0].start, later[0].heard), (102 * H, 0));
         }
     }
 }

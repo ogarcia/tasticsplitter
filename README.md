@@ -185,6 +185,7 @@ Clients then connect to the proxy as they would to a network node, e.g.
 | `TASTICSPLITTER_RESYNC_MINUTES` | Minutes between full re-reads of the radio's config, 0 = only when it changes (default: 60) |
 | `TASTICSPLITTER_MESSAGES_RETENTION_DAYS` | Days to keep stored messages, 0 = forever (default: 0) |
 | `TASTICSPLITTER_CLIENTS_RETENTION_DAYS` | Days a client may stay away before it is forgotten, 0 = never (default: 180) |
+| `TASTICSPLITTER_STATS_RETENTION_DAYS` | Days to keep the panel's hourly figures, 0 = forever (default: 180; panel builds only) |
 | `TASTICSPLITTER_PANEL_LISTEN` | Address of the [panel](#panel) (default: 127.0.0.1:4480; panel builds only) |
 | `TASTICSPLITTER_PANEL_TOKEN` | Token the panel asks for; none = open (panel builds only) |
 | `TASTICSPLITTER_NO_PANEL` | Don't serve the panel (panel builds only) |
@@ -208,7 +209,8 @@ At startup and every 24 hours the proxy purges the SQLite database
 (`<data-dir>/state.db`) according to the retention settings, then returns
 the freed space with an incremental vacuum. Messages expire by local
 arrival time. A client forgotten after the clients retention is treated
-as new when it comes back.
+as new when it comes back. In panel builds, the hourly figures behind
+its charts go after the stats retention.
 
 ### Panel
 
@@ -233,7 +235,18 @@ counters by port, channel, node, hops and hour; the traceroutes and
 neighbour reports the radio got; and the splitter's own activity, the
 last 1000 things it logged from INFO up (the radio connecting or lost,
 apps coming and going, commands from the panel...), whatever
-`--log-level` the console has. It needs no map tiles nor anything else
+`--log-level` the console has.
+
+Its charts (traffic, battery and channel use) are the exception: they are
+kept in the database too, an hour a row, written every few minutes and
+as the splitter stops, for as long as `--stats-retention-days` says (180
+by default). After a restart they go on from where they were, and a click
+on one opens it over longer spans: a day, a week, 30 days, and 3 months, a
+year or all of it once that much is kept. Hours the splitter was not
+running in are left empty, not counted as quiet. A year of them takes
+under a megabyte.
+
+It needs no map tiles nor anything else
 from the Internet. It is at
 `http://127.0.0.1:4480/` unless told otherwise; to reach it from other
 machines, or not to serve it at all:

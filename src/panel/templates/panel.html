@@ -48,12 +48,12 @@
             <h2>channels</h2>
             <div id="st-channels"></div>
             <h2>channel use</h2>
-            <div id="st-util"></div>
+            <div id="st-util" class="zoom" data-chart="util"></div>
           </div>
           <div class="column">
             <h2 id="st-traffic-title">traffic</h2>
             <div class="figures" id="st-figures"></div>
-            <div id="st-hourly"></div>
+            <div id="st-hourly" class="zoom" data-chart="traffic"></div>
             <div id="st-ports"></div>
           </div>
           <div class="column">
@@ -89,10 +89,10 @@
             <dl class="kv" id="rd-node"></dl>
             <h2>power</h2>
             <div class="figures three" id="rd-power"></div>
-            <div class="chart" id="rd-battery"></div>
+            <div class="chart zoom" id="rd-battery" data-chart="battery"></div>
             <h2>air</h2>
             <div class="figures three" id="rd-air"></div>
-            <div class="chart" id="rd-util"></div>
+            <div class="chart zoom" id="rd-util" data-chart="util"></div>
             <h2>channels</h2>
             <div id="rd-channels"></div>
           </div>
@@ -170,7 +170,7 @@
           <div class="column">
             <h2 class="with-tools"><span id="tf-title">since the splitter started</span><span class="legend-at" id="tf-legend"></span></h2>
             <div class="figures four" id="tf-figures"></div>
-            <div class="chart" id="stats-hourly"></div>
+            <div class="chart zoom" id="stats-hourly" data-chart="traffic"></div>
             <button type="button" class="more-toggle" id="tf-more" aria-expanded="false">all the numbers</button>
           </div>
           <div class="column more">
@@ -319,6 +319,22 @@
         <button type="button" id="packet-close" title="Close (Esc)">close</button>
       </div>
       <div class="body" id="packet-body"></div>
+    </dialog>
+
+    <dialog id="chart-dialog" aria-labelledby="chart-title">
+      <div class="head">
+        <h2 id="chart-title" tabindex="-1" autofocus>chart</h2>
+        <button type="button" id="chart-close" title="Close (Esc)">close</button>
+      </div>
+      <div class="body chart-body">
+        <div class="chart-tools">
+          <fieldset class="pill ranges" id="chart-ranges" aria-label="Span"></fieldset>
+          <span id="chart-legend"></span>
+        </div>
+        <div id="chart-plot"></div>
+        <p class="dim chart-note" id="chart-note"></p>
+        <details class="chart-table"><summary>as a table</summary><div id="chart-table"></div></details>
+      </div>
     </dialog>
 
     <dialog id="contact-dialog" aria-labelledby="contact-title">

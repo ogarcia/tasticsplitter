@@ -45,6 +45,9 @@ const ADMIN_RESYNC_DELAY: Duration = Duration::from_secs(3);
 const ECHO_GRACE: Duration = Duration::from_secs(1);
 const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 const TICK: Duration = Duration::from_secs(1);
+/// How often the panel's hourly figures are written to the database.
+#[cfg(feature = "panel")]
+const HOURS_SAVE_INTERVAL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone)]
 pub enum Backend {
@@ -110,6 +113,10 @@ pub enum Query {
     Stats(oneshot::Sender<crate::traffic::Stats>),
     #[cfg(feature = "panel")]
     Health(oneshot::Sender<crate::traffic::Health>),
+    /// This hour's figures and the last one's, as they are now, for the
+    /// database.
+    #[cfg(feature = "panel")]
+    Hours(oneshot::Sender<Vec<crate::store::HourRow>>),
     /// The radio's configuration as cached: every part of it, as it came.
     #[cfg(feature = "panel")]
     Config(oneshot::Sender<RadioConfig>),
@@ -771,6 +778,23 @@ impl Core {
             shutdown_rx.clone(),
         ));
 
+        // The panel's figures go on from those kept, and are kept as they go.
+        #[allow(unused_mut)]
+        let mut traffic = Traffic::new();
+        #[cfg(feature = "panel")]
+        {
+            let day_ago = chrono::Utc::now().timestamp() - 24 * 3600;
+            match store.hours(day_ago, 3600, 0).await {
+                Ok(rows) => traffic.seed(&rows),
+                Err(e) => tracing::warn!(error = %e, "could not read the hourly figures kept"),
+            }
+            tokio::spawn(hours_loop(
+                store.clone(),
+                query_tx.clone(),
+                shutdown_rx.clone(),
+            ));
+        }
+
         Ok(Self {
             config,
             store,
@@ -792,7 +816,7 @@ impl Core {
             query_tx,
             query_rx,
             events: broadcast::channel(EVENTS_BACKLOG).0,
-            traffic: Traffic::new(),
+            traffic,
         })
     }
 
@@ -815,6 +839,15 @@ impl Core {
     }
 
     pub async fn run(&mut self) -> Result<()> {
+        let result = self.serve().await;
+        #[cfg(feature = "panel")]
+        if let Err(e) = self.store.save_hours(&self.traffic.hours_now()).await {
+            tracing::warn!(error = %e, "could not keep the hourly figures");
+        }
+        result
+    }
+
+    async fn serve(&mut self) -> Result<()> {
         let mut backoff = Backoff::new(self.config.reconnect_max);
         loop {
             self.set_state(RadioState::Connecting);
@@ -1602,6 +1635,10 @@ impl Core {
                 let _ = reply.send(self.traffic.health_reports());
             }
             #[cfg(feature = "panel")]
+            Query::Hours(reply) => {
+                let _ = reply.send(self.traffic.hours_now());
+            }
+            #[cfg(feature = "panel")]
             Query::Config(reply) => {
                 let config = self
                     .cache
@@ -1936,6 +1973,7 @@ async fn maintenance_loop(
             Ok(stats) => tracing::info!(
                 messages = stats.messages,
                 clients = stats.clients,
+                hours = stats.hours,
                 "database maintenance done"
             ),
             Err(e) => tracing::warn!(error = %e, "database maintenance failed"),
@@ -1943,6 +1981,32 @@ async fn maintenance_loop(
         tokio::select! {
             _ = tokio::time::sleep(MAINTENANCE_INTERVAL) => {}
             _ = shutdown_rx.wait_for(|stop| *stop) => return,
+        }
+    }
+}
+
+/// Write the panel's hourly figures every few minutes, so a restart loses
+/// only the last ones; the core writes them once more as it stops.
+#[cfg(feature = "panel")]
+async fn hours_loop(
+    store: Arc<Store>,
+    queries: mpsc::UnboundedSender<Query>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(HOURS_SAVE_INTERVAL) => {}
+            _ = shutdown_rx.wait_for(|stop| *stop) => return,
+        }
+        let (reply, answer) = oneshot::channel();
+        if queries.send(Query::Hours(reply)).is_err() {
+            return;
+        }
+        let Ok(hours) = answer.await else {
+            continue;
+        };
+        if let Err(e) = store.save_hours(&hours).await {
+            tracing::warn!(error = %e, "could not keep the hourly figures");
         }
     }
 }

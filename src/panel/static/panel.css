@@ -770,6 +770,19 @@ dialog#packet-dialog { width: min(760px, calc(100vw - 32px)); }
 #packet-body .hex { display: block; font-size: 12px; line-height: 1.7; word-spacing: 0.2ch; overflow-wrap: anywhere; color: var(--dim); }
 tr[data-seq], .line-row[data-seq] { cursor: pointer; }
 dialog tr[data-seq] { cursor: auto; }
+/* A chart opens bigger, over longer spans. */
+.zoom { cursor: zoom-in; }
+.zoom:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+dialog#chart-dialog { width: min(1000px, calc(100vw - 32px)); }
+.chart-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 20px; margin-bottom: 14px; }
+#chart-plot { min-height: 120px; }
+.chart-table { margin-top: 14px; }
+.chart-table summary { cursor: pointer; color: var(--muted); }
+.chart-table table { margin-top: 8px; }
+/* As many as there are spans kept; the thumb under the one chosen. */
+.pill.ranges { grid-template-columns: repeat(var(--n, 1), 1fr); }
+.pill.ranges .thumb { width: calc((100% - 6px) / var(--n, 1)); transform: translateX(calc(var(--at, 0) * 100%)); }
+.pill.ranges label { padding: 4px 12px; font-variant-numeric: tabular-nums; }
 .contact-body { display: flex; flex-direction: column; align-items: center; gap: 12px; text-align: center; }
 .contact-body .qr { width: min(300px, 100%); }
 .share-line { display: flex; align-items: center; gap: 12px; margin: 0 0 14px; min-width: 0; }
