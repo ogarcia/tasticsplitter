@@ -1456,6 +1456,9 @@ function chatWith(num) {
 
 function packetsOf(num) {
   $("f-node").value = hexId(num);
+  // Our own node's are ours: shown, they need the switch on.
+  if (num === radio?.node?.num && !$("f-ours").checked) setOurs(true);
+  packetsAsked++;
   packets = [];
   chosenSeq = null;
   show("traffic");
@@ -1860,6 +1863,10 @@ function stepPacket(by) {
   row?.scrollIntoView({ block: "nearest" });
 }
 
+// Grows whenever the log, or the status page's, is read anew, so an answer
+// to the filters before is told apart and dropped.
+let packetsAsked = 0;
+
 // New ones on top, unless paused.
 async function loadPackets() {
   if (!$("f-live").checked && packets.length) return;
@@ -1873,23 +1880,35 @@ async function loadPackets() {
   const newest = packets[0]?.seq;
   q.set("limit", "100");
   if (newest) q.set("after", newest);
+  const asked = packetsAsked;
   const page = await api(`/packets?${q}`);
+  // The filters changed while it was on its way: it answers the old ones.
+  if (asked !== packetsAsked) return;
   if (!newest) $("packets-more").hidden = page.length < 100;
   packets = [...page, ...packets].slice(0, LOG_SHOWN);
   drawPackets(newest ?? Infinity);
 }
 
 function reloadPackets() {
+  packetsAsked++;
   packets = [];
   chosenSeq = null;
   refresh("packets");
 }
-for (const id of ["f-origin", "f-port", "f-channel"]) $(id).addEventListener("change", reloadPackets);
+// What only our own node's packets have turns them on: from the radio,
+// the apps or the panel, or our node asked for by name.
+function reloadOurs() {
+  const from = $("f-origin").value;
+  const ours = ["local", "app", "panel"].includes(from) || (radio?.node && nodeAsked() === radio.node.num);
+  if (ours && !$("f-ours").checked) setOurs(true);
+  else reloadPackets();
+}
+for (const id of ["f-origin", "f-port", "f-channel"]) $(id).addEventListener("change", reloadOurs);
 // The node box filters as it is typed, a moment after the last key.
 let nodeTyping;
 $("f-node").addEventListener("input", () => {
   clearTimeout(nodeTyping);
-  nodeTyping = setTimeout(reloadPackets, 300);
+  nodeTyping = setTimeout(reloadOurs, 300);
 });
 $("f-node").addEventListener("keydown", (e) => e.key === "Enter" && e.target.blur());
 $("f-live").addEventListener("change", () => ($("f-live").checked ? refresh("packets") : drawFilterSaid()));
@@ -1923,7 +1942,9 @@ async function loadOlder() {
     const q = filterQuery();
     q.set("limit", "100");
     q.set("before", oldest);
+    const asked = packetsAsked;
     const page = await api(`/packets?${q}`);
+    if (asked !== packetsAsked) return;
     packets.push(...page);
     $("packets-more").hidden = page.length < 100;
     drawPackets();
@@ -2167,30 +2188,31 @@ let preview = [];
 // The same in status and in the traffic log: one switch moves both.
 const ours = { get: () => localStorage.getItem("tasticsplitter.ours") === "yes" };
 $("st-ours").checked = $("f-ours").checked = ours.get();
-for (const id of ["st-ours", "f-ours"]) {
-  $(id).addEventListener("change", () => {
-    const on = $(id).checked;
-    $("st-ours").checked = $("f-ours").checked = on;
-    try {
-      if (on) localStorage.setItem("tasticsplitter.ours", "yes");
-      else localStorage.removeItem("tasticsplitter.ours");
-    } catch {}
-    // Both lists start again, whichever is shown: the other reads itself
-    // anew with the switch as it is when it is shown.
-    preview = [];
-    packets = [];
-    chosenSeq = null;
-    if (current === "status") refresh("preview");
-    if (current === "traffic") refresh("packets");
-  });
+function setOurs(on) {
+  $("st-ours").checked = $("f-ours").checked = on;
+  try {
+    if (on) localStorage.setItem("tasticsplitter.ours", "yes");
+    else localStorage.removeItem("tasticsplitter.ours");
+  } catch {}
+  // Both lists start again, whichever is shown: the other reads itself
+  // anew with the switch as it is when it is shown.
+  packetsAsked++;
+  preview = [];
+  packets = [];
+  chosenSeq = null;
+  if (current === "status") refresh("preview");
+  if (current === "traffic") refresh("packets");
 }
+for (const id of ["st-ours", "f-ours"]) $(id).addEventListener("change", () => setOurs($(id).checked));
 
 async function loadPreview() {
   const newest = preview[0]?.seq;
   const q = new URLSearchParams({ limit: String(statusPackets()) });
   if (newest) q.set("after", newest);
   if (!$("st-ours").checked && radio?.node) q.set("not_from", hexId(radio.node.num));
+  const asked = packetsAsked;
   const page = await api(`/packets?${q}`);
+  if (asked !== packetsAsked) return;
   preview = [...page, ...preview].slice(0, statusPackets());
   $("st-packets").replaceChildren(...(preview.length
     ? preview.map((p) => packetRow(p, newest != null && p.seq > newest))
@@ -2332,6 +2354,7 @@ function refreshAll() {
   // Names and channels first: the rest shows them.
   Promise.all([loadNodes(), loadRadio()]).catch(() => {}).finally(() => {
     for (const kind of ["clients", "messages", "database", "stats"]) refresh(kind);
+    packetsAsked++;
     packets = [];
     preview = [];
     activity = [];
