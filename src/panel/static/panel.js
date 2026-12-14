@@ -642,7 +642,7 @@ function drawParts() {
     $("rd-gist").replaceChildren(found.length
       ? `found in ${found.length === 1 ? "1 section" : `${found.length} sections`}${parts > 1 ? ` of ${parts} parts` : ""} · a title opens its part`
       : "nothing matches");
-    $("rd-settings").replaceChildren(...found.map(({ p, s, rows }) => card(s, rows, p)));
+    $("rd-settings").replaceChildren(...stacks(found.map(({ rows }) => rows.length), found.map(({ p, s, rows }) => card(s, rows, p))));
     return;
   }
   const sections = taken.get(radioPart) || [];
@@ -651,10 +651,29 @@ function drawParts() {
   const cards = sections.map((s) => ({ s, rows: fieldRows(s.fields, { unset }) }));
   const shown = cards.filter((c) => c.rows.length);
   const hidden = cards.length - shown.length;
-  $("rd-settings").replaceChildren(...shown.map(({ s, rows }) => card(s, rows)),
+  $("rd-settings").replaceChildren(...stacks(shown.map(({ rows }) => rows.length), shown.map(({ s, rows }) => card(s, rows))),
     ...(hidden && !unset ? [el("p", { className: "faint" }, `${hidden === 1 ? "1 more" : `${hidden} more`} left as they come: `,
       cards.filter((c) => !c.rows.length).map((c) => c.s.title).join(", "))] : []));
   if (config && !shown.length && !hidden) $("rd-settings").replaceChildren(el("p", { className: "faint" }, "all left as they come"));
+}
+
+// The cards in two stacks, in order: the first ones on the left, as many as
+// leave the two the least apart, by rows; on a tie the left takes more. Said
+// by the rows, not the drawn heights, so a card never moves from one side to
+// the other as the page draws again.
+function stacks(rows, drawn) {
+  if (!drawn.length) return [];
+  const weights = rows.map((n) => n + 1);
+  const all = weights.reduce((a, b) => a + b, 0);
+  let left = 0, best = 0, gap = Infinity;
+  for (let k = 1; k <= weights.length; k++) {
+    left += weights[k - 1];
+    const d = Math.abs(all - 2 * left);
+    if (d <= gap) (gap = d), (best = k);
+    else break;
+  }
+  return [el("div", { className: "stacks" },
+    el("div", { className: "stack" }, ...drawn.slice(0, best)), el("div", { className: "stack" }, ...drawn.slice(best)))];
 }
 
 // From a search, to the part a section is in, with that section in sight.
