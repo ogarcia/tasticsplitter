@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -223,6 +223,9 @@ pub struct RadioView {
     pub syncing: bool,
     /// Times the radio was lost since the start.
     pub losses: u32,
+    /// The radio's clock, as its last packets said: when, and how far
+    /// ahead of the splitter's, `None` if it has no time.
+    pub clock: Option<(i64, Option<i64>)>,
     pub my_node_num: Option<u32>,
     pub long_name: Option<String>,
     pub short_name: Option<String>,
@@ -561,6 +564,60 @@ const HISTORY_PORTS: [pb::PortNum; 4] = [
     pb::PortNum::NodeStatusApp,
 ];
 
+/// The radio's clock, as the rx_time it stamps on each packet it hands
+/// over says: Meshtastic has no command to read it. Late packets (those it
+/// kept while nobody was connected) are stamped earlier than they arrive,
+/// so the most ahead of the last few is the one to believe.
+#[derive(Debug, Default)]
+struct ClockReads {
+    /// Splitter time each of the last live packets arrived at, and how far
+    /// its rx_time was ahead of it.
+    seen: VecDeque<(i64, i64)>,
+    /// Splitter time of the last packet stamped 0: the radio has no time
+    /// it trusts.
+    unset_at: Option<i64>,
+    /// What is kept is from before the clock was set or the radio read
+    /// again: the next packet starts afresh.
+    stale: bool,
+}
+
+impl ClockReads {
+    /// How long a packet's word on the clock is kept, in seconds.
+    const KEEP: i64 = 600;
+    const MOST: usize = 64;
+
+    fn note(&mut self, rx_time: u32, now: i64) {
+        if std::mem::take(&mut self.stale) {
+            self.seen.clear();
+        }
+        if rx_time == 0 {
+            self.seen.clear();
+            self.unset_at = Some(now);
+            return;
+        }
+        self.unset_at = None;
+        self.seen.push_back((now, i64::from(rx_time) - now));
+        while self.seen.len() > Self::MOST
+            || self
+                .seen
+                .front()
+                .is_some_and(|(at, _)| now - at > Self::KEEP)
+        {
+            self.seen.pop_front();
+        }
+    }
+
+    /// When it was last told, and how far ahead of the splitter's the
+    /// radio's clock is; `None` ahead when it has no time.
+    fn read(&self) -> Option<(i64, Option<i64>)> {
+        if let Some(at) = self.unset_at {
+            return Some((at, None));
+        }
+        let at = self.seen.back()?.0;
+        Some((at, self.seen.iter().map(|(_, ahead)| *ahead).max()))
+    }
+}
+
 /// When the radio got a packet, 0 if it does not say.
 fn rx_time(p: &pb::MeshPacket) -> u32 {
     p.rx_time.unwrap_or(0)
@@ -749,6 +806,8 @@ pub struct Core {
     up_since: Option<Instant>,
     /// Times the radio was lost since the start.
     losses: u32,
+    /// The radio's clock, as its packets say.
+    clock: ClockReads,
     state: RadioState,
     last_error: Option<String>,
     next_attempt: Option<i64>,
@@ -817,6 +876,7 @@ impl Core {
             reboot_expected: None,
             up_since: None,
             losses: 0,
+            clock: ClockReads::default(),
             state: RadioState::Connecting,
             last_error: None,
             next_attempt: None,
@@ -1062,6 +1122,7 @@ impl Core {
             }
         };
         tracing::info!(nonce, reason, "requesting configuration from radio");
+        self.clock.stale = true;
         self.sync = Some(Sync {
             nonce,
             started_at: Instant::now(),
@@ -1173,6 +1234,16 @@ impl Core {
         if is_firmware_replay(p) {
             tracing::trace!(id = p.id, "history replay with newer data, kept");
             return;
+        }
+        let ahead = |c: &ClockReads| c.read().map(|(_, ahead)| ahead);
+        let before = ahead(&self.clock);
+        self.clock.note(rx_time(p), chrono::Utc::now().timestamp());
+        let moved = match (before, ahead(&self.clock)) {
+            (Some(Some(was)), Some(Some(now))) => (now - was).abs() > 2,
+            (was, now) => was != now,
+        };
+        if moved {
+            self.emit(Event::Radio);
         }
         let my_node_num = self.cache.as_ref().map_or(0, |c| c.my_node_num);
         if let Some(seq) = self.traffic.heard(p, my_node_num) {
@@ -1728,6 +1799,7 @@ impl Core {
                 return Ok(());
             }
             Command::SetTime => {
+                self.clock.stale = true;
                 self.send_admin(io, A::SetTimeOnly(chrono::Utc::now().timestamp() as u32))
             }
             Command::Reboot => {
@@ -1827,6 +1899,7 @@ impl Core {
                 .map(|t| now - t.elapsed().as_secs() as i64),
             syncing: self.sync.is_some(),
             losses: self.losses,
+            clock: self.clock.read(),
             my_node_num: self.cache.as_ref().map(|c| c.my_node_num),
             long_name: owner.as_ref().map(|u| u.long_name.clone()),
             short_name: owner.as_ref().map(|u| u.short_name.clone()),
@@ -2174,6 +2247,28 @@ mod tests {
         // Unknown or unreadable: assume it changes something.
         assert!(admin_changes_node(&[0xFF, 0xFF]));
         assert!(admin_changes_node(&[]));
+    }
+
+    #[test]
+    fn the_clock_is_the_most_ahead_of_the_last_packets() {
+        let mut clock = ClockReads::default();
+        assert_eq!(clock.read(), None);
+        // Live, 30 s behind; then one it kept from before, stamped earlier.
+        clock.note(1_000_000 - 30, 1_000_000);
+        clock.note(1_000_000 - 900, 1_000_010);
+        assert_eq!(clock.read(), Some((1_000_010, Some(-30))));
+        // What is older than KEEP is forgotten.
+        clock.note(1_000_700 - 40, 1_000_700);
+        assert_eq!(clock.read(), Some((1_000_700, Some(-40))));
+        // Set: the next packet starts afresh, even if behind what was.
+        clock.stale = true;
+        clock.note(1_000_800 - 1, 1_000_800);
+        assert_eq!(clock.read(), Some((1_000_800, Some(-1))));
+        // Stamped 0: no time it trusts, until a stamped one comes.
+        clock.note(0, 1_000_900);
+        assert_eq!(clock.read(), Some((1_000_900, None)));
+        clock.note(1_000_950, 1_000_950);
+        assert_eq!(clock.read(), Some((1_000_950, Some(0))));
     }
 
     #[test]

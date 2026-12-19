@@ -553,6 +553,7 @@ function drawRadio() {
     ["link", [el("span", { className: tone }, label), radio.up_since ? ` since ${hm(radio.up_since)}` : "",
       el("span", { className: "dim" }, ` · ${radio.backend}`),
       radio.losses ? el("span", { className: "warn" }, ` · ${radio.losses === 1 ? "lost once" : `lost ${radio.losses} times`}`) : ""]],
+    ["clock", radioClock()],
     radio.state === "waiting" ? ["why", el("span", { className: "bad" }, radio.last_error || "—")] : null,
     radio.state === "waiting" && radio.next_attempt ? ["next try", inSecs(radio.next_attempt)] : null,
     ["lora", joined(radio.region, radio.preset || (radio.region ? "custom" : ""), hops && `hop ${hops.value}`)],
@@ -1104,6 +1105,39 @@ async function loadHealth() {
   health = await api("/radio/health");
   await loadDay();
   drawRadio();
+}
+
+// The radio's clock, as it goes now, in minutes: the time if it is less
+// than a day off (and the day, if not today), the day alone if it is more.
+function radioTime() {
+  const d = new Date((now() + radio.clock.ahead) * 1000), today = new Date();
+  const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  const year = d.getFullYear() === today.getFullYear() ? {} : { year: "numeric" };
+  const day = d.toLocaleDateString([], { day: "numeric", month: "short", ...year });
+  if (Math.abs(radio.clock.ahead) >= 86400) return day;
+  return d.toDateString() === today.toDateString() ? time : `${day} ${time}`;
+}
+
+// How far off: the two largest units at most.
+function offBy(far) {
+  if (far < 60) return `${far}s`;
+  if (far < 3600) return `${Math.round(far / 60)}m`;
+  if (far < 86400) return duration(far).replace(/ 0m$/, "");
+  return `${Math.round(far / 86400)}d`;
+}
+
+// How far the radio's clock is from the splitter's, on one line. To set
+// it, the clock command (t).
+function radioClock() {
+  const c = radio.clock;
+  if (!c) return el("span", { className: "one-line dim", title: "The next packet tells it" }, "not known yet");
+  const told = `As the last packet said, ${ago(c.at)}`;
+  if (c.ahead == null) return el("span", { className: "one-line warn", title: `${told}: it stamps them 0. To set it, t` }, "not set");
+  const off = c.ahead, far = Math.abs(off);
+  const said = far <= 2 ? el("span", { className: "ok" }, "in step")
+    : el("span", { className: far < 60 ? "dim" : "warn" }, `${offBy(far)} ${off > 0 ? "ahead" : "behind"}`);
+  return el("span", { className: "one-line", title: far <= 2 ? told : `${told}. To set it, t` },
+    el("span", { id: "rd-clock" }, radioTime()), " · ", said);
 }
 
 function duration(secs) {
@@ -2163,7 +2197,7 @@ async function loadDatabase() {
 
 const DOINGS = {
   resync: () => act("POST", "/radio/resync", "reading its configuration again"),
-  time: () => act("POST", "/radio/time", "its clock is set"),
+  time: () => act("POST", "/radio/time", "the splitter's time sent; the next packet tells its clock"),
   reboot: () => confirm("Reboot the radio? Every app loses it until it is back, in a few seconds.") &&
     act("POST", "/radio/reboot", "it reboots in 2 s; the splitter reconnects on its own"),
   "reset-nodes": () => prompt("This empties the radio's node database (favourites stay). Type reset to go on.") === "reset" &&
@@ -2411,6 +2445,10 @@ function live() {
 
 show(location.hash.slice(1));
 live();
+// The radio's clock goes on between packets.
+setInterval(() => {
+  if (current === "radio" && radio?.clock?.ahead != null && $("rd-clock")) $("rd-clock").textContent = radioTime();
+}, 1000);
 // Relative times ("3m ago") get old: draw again now and then.
 setInterval(() => {
   refresh("radio");

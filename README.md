@@ -269,7 +269,9 @@ its clock, reboot, forget a node or empty its node database (none of it
 goes on the air), and the splitter's database looked after: its size and
 what it keeps, a copy to download, its free space given back, old
 messages deleted and app identities forgotten. Factory resets are left to
-the official apps.
+the official apps. Meshtastic has no command to read the radio's clock:
+the panel shows it as the receive time it stamps on the packets it hands
+over says, with how far it is from the splitter's, or that it has none.
 
 It keeps itself current: `/api/v1/events` streams what changes as it
 changes (server-sent events), and the page reads again what it names.

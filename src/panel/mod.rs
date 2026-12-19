@@ -322,6 +322,7 @@ mod tests {
                             up_since: Some(1_700_000_000),
                             syncing: false,
                             losses: 2,
+                            clock: Some((1_700_000_100, Some(-160))),
                             my_node_num: Some(0x1234_5678),
                             long_name: Some("Base".into()),
                             short_name: Some("BASE".into()),
@@ -485,6 +486,9 @@ mod tests {
         assert_eq!(radio["state"], "up");
         assert_eq!(radio["node"]["id"], "!12345678");
         assert_eq!(radio["queue"]["free"], 15);
+        // 160 s behind the splitter.
+        assert_eq!(radio["clock"]["ahead"], -160);
+        assert_eq!(radio["clock"]["time"], 1_699_999_940);
     }
 
     #[tokio::test]

@@ -185,6 +185,18 @@ impl From<RadioState> for RadioStateDto {
 }
 
 #[derive(Serialize, ToSchema)]
+pub struct RadioClock {
+    /// The splitter's unix time when the last packet said it.
+    at: i64,
+    /// The radio's unix time then; `null` if it has no time it trusts
+    /// (it stamps its packets 0).
+    time: Option<i64>,
+    /// How far the radio is ahead of the splitter, in seconds; behind if
+    /// negative, `null` if it has no time.
+    ahead: Option<i64>,
+}
+
+#[derive(Serialize, ToSchema)]
 pub struct Radio {
     /// How it is reached: `serial <path>@<baud>` or `tcp <host>:<port>`.
     backend: String,
@@ -201,6 +213,9 @@ pub struct Radio {
     syncing: bool,
     /// Times the radio was lost since the splitter started.
     losses: u32,
+    /// Its clock, as the receive time it stamps on the packets it hands
+    /// over says; once one came.
+    clock: Option<RadioClock>,
     /// The local node, once its configuration was read.
     node: Option<LocalNode>,
     /// Nodes in its node database.
@@ -275,6 +290,11 @@ async fn radio(State(state): State<AppState>) -> Result<Json<Radio>, ApiError> {
         up_since: view.up_since,
         syncing: view.syncing,
         losses: view.losses,
+        clock: view.clock.map(|(at, ahead)| RadioClock {
+            at,
+            time: ahead.map(|ahead| at + ahead),
+            ahead,
+        }),
         node: view.my_node_num.map(|num| LocalNode {
             num,
             id: node_id(num),
